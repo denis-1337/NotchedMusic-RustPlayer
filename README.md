@@ -50,7 +50,7 @@ Two more shapes of the same build:
 
 ```bash
 ./notched-music-1.0.0-linux-x86_64.run   # self-extracting, installs to ~/.local/share/notchedmusic
-NotchedMusic-x86_64.AppImage             # one single file, run it anywhere (FUSE or --appimage-extract)
+notched-music-1.0.0-x86_64.AppImage       # one single file, run it anywhere (FUSE or --appimage-extract)
 ```
 
 If you like an application-menu entry:
