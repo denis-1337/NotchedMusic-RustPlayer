@@ -201,10 +201,13 @@ libraries egui needs at runtime, then `cargo clippy -- -D warnings`, `cargo test
 `cargo run --release -- --selftest`, `./build.sh`, and `dist/*` as an artifact.  There is no audio
 device in the runner, so the tests that want one step aside instead of failing.
 
-## Port from the Python/Qt version
+## Where this implementation comes from
 
-Same engine, same preset JSON (`schema: 1`, three bands with `kind/freq/q/gain_db/order/enabled`), so
-presets can be copied over from `~/.config/notchedmusic/`.  Differences worth knowing: no ffmpeg (the
-decoder is built in), egui instead of Qt (hence ASCII-only labels), the device list comes from ALSA
-rather than PulseAudio, and the settings live in `settings.json` *and* `last-settings.json` instead of
-QSettings.
+This repository is the only one; it replaced an earlier prototype that used the same maths.
+What stayed compatible on purpose: the preset JSON (`schema: 1`, three bands with
+`kind/freq/q/gain_db/order/enabled`), so files already sitting in `~/.config/notchedmusic/presets/`
+still load, and the notion of a "Last Settings" state written on a 900 ms debounce.
+What is deliberately different now: no ffmpeg (the decoder is built in), egui instead of a toolkit
+with system packages (hence ASCII-only labels), the device list comes from ALSA rather than
+PulseAudio, and settings live in `settings.json` *and* `last-settings.json` instead of a
+registry-style store.
