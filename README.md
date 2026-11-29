@@ -35,16 +35,23 @@ Written in Rust. One binary, no Python, no ffmpeg, no Qt, no web runtime.
 
 ### 1) Ready to run
 
-Grab the newest release and unpack it:
+Grab the newest [release](../../releases) and unpack it:
 
 ```bash
-tar xf notched-music-linux-x86_64.tar.gz
-cd notched-music
+tar xf notched-music-1.0.0-linux-x86_64.tar.gz
+cd notched-music-1.0.0-linux-x86_64
 ./notched-music
 ```
 
 That is all. Nothing is installed, nothing is written outside your own configuration folder.
 The same archive works on any x86-64 Linux with glibc ≥ 2.31 (Ubuntu 20.04+, Debian 11+, Fedora 34+, Arch).
+
+Two more shapes of the same build:
+
+```bash
+./notched-music-1.0.0-linux-x86_64.run   # self-extracting, installs to ~/.local/share/notchedmusic
+NotchedMusic-x86_64.AppImage             # one single file, run it anywhere (FUSE or --appimage-extract)
+```
 
 If you like an application-menu entry:
 
