@@ -1059,10 +1059,10 @@ playlist and curve to move it, and pull the window's edge to resize.",
                     }
                 }
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(format!("{} files", self.tracks.len()));
-            });
         });
+        // On its own line: in a narrow playlist panel the count would otherwise
+        // sit directly behind the "Down" button.
+        ui.label(RichText::new(format!("{} files", self.tracks.len())).weak());
         ui.separator();
         let current = self.status.index;
         let sel = self.sel_row;
