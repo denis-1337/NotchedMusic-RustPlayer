@@ -91,24 +91,44 @@ fn shapes(w: f32, h: f32) -> (Vec<egui::Shape>, Rect) {
 }
 
 #[test]
-fn no_label_is_cut_off_at_the_side_of_the_window() {
-    for (w, h) in [(520.0f32, 400.0f32), (900.0, 620.0), (1400.0, 900.0)] {
+fn nothing_is_laid_out_past_the_side_of_the_window() {
+    // Anything wider than the window is clipped and simply gone.  Vertical
+    // overflow is fine (the filter row scrolls), horizontal overflow is not: no
+    // scroll area scrolls sideways here.
+    for (w, h) in [
+        (520.0f32, 400.0f32),
+        (700.0, 500.0),
+        (900.0, 620.0),
+        (1400.0, 900.0),
+    ] {
         let (shapes, screen) = shapes(w, h);
-        let mut cut = 0;
+        let mut over = 0.0_f32;
+        let mut worst = String::new();
         for shape in &shapes {
-            if let egui::Shape::Text(t) = shape {
-                // `galley.rect` is local to the layout; the rectangle the text is
-                // placed in is the bounding rect of the shape.
-                let r = shape.visual_bounding_rect();
-                // Horizontally nothing may stick out: scroll areas only scroll
-                // downwards, and a label running over the right edge is gone.
-                if r.min.x < screen.min.x - 1.0 || r.max.x > screen.max.x + 1.0 {
-                    cut += 1;
-                    eprintln!("{w} × {h}: \"{}\" at {r:?}", t.galley.text());
-                }
+            if matches!(shape, egui::Shape::Noop | egui::Shape::Vec(_)) {
+                continue;
+            }
+            let r = shape.visual_bounding_rect();
+            let right = (r.max.x - screen.max.x).max(0.0);
+            let left = (screen.min.x - r.min.x).max(0.0);
+            if right.max(left) > over {
+                over = right.max(left);
+                worst = describe(shape);
             }
         }
-        assert_eq!(cut, 0, "{w} × {h}: labels running over the window edge");
+        assert!(
+            over <= 2.0,
+            "{w} × {h}: {} px past the window edge, worst shape {worst}",
+            over
+        );
+    }
+}
+
+/// Short, stable description of an offending shape.
+fn describe(shape: &egui::Shape) -> String {
+    match shape {
+        egui::Shape::Text(t) => format!("text {:?}", t.galley.text()),
+        other => format!("{:?}", std::mem::discriminant(other)),
     }
 }
 
