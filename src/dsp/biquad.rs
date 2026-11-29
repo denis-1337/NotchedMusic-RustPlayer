@@ -88,11 +88,7 @@ impl Coefs {
 
     /// Exact identity test, used to skip sections that do nothing.
     pub fn is_identity(&self) -> bool {
-        self.b0 == 1.0
-            && self.b1 == 0.0
-            && self.b2 == 0.0
-            && self.a1 == 0.0
-            && self.a2 == 0.0
+        self.b0 == 1.0 && self.b1 == 0.0 && self.b2 == 0.0 && self.a1 == 0.0 && self.a2 == 0.0
     }
 
     /// Largest absolute deviation from the identity coefficients.

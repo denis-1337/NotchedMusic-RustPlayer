@@ -122,7 +122,11 @@ impl Resampler {
         }
         let ratio = rate_out / rate_in;
         // Cut at whichever Nyquist is lower.
-        let fc = if ratio < 1.0 { BAND_KEEP * ratio } else { BAND_KEEP };
+        let fc = if ratio < 1.0 {
+            BAND_KEEP * ratio
+        } else {
+            BAND_KEEP
+        };
         Ok(Resampler {
             ratio,
             step: rate_in / rate_out,
@@ -238,9 +242,17 @@ impl Resampler {
     }
 
     /// Resample a whole buffer in one go (used by tests and offline tools).
-    pub fn process_all(input: &[f32], frames: usize, channels: usize, rate_in: f64, rate_out: f64) -> Result<Vec<f32>, ResampleError> {
+    pub fn process_all(
+        input: &[f32],
+        frames: usize,
+        channels: usize,
+        rate_in: f64,
+        rate_out: f64,
+    ) -> Result<Vec<f32>, ResampleError> {
         let mut r = Resampler::new(rate_in, rate_out, channels)?;
-        let mut out = Vec::with_capacity((frames as f64 * (rate_out / rate_in)) as usize * channels + channels);
+        let mut out = Vec::with_capacity(
+            (frames as f64 * (rate_out / rate_in)) as usize * channels + channels,
+        );
         r.push(input, frames, &mut out);
         r.flush(&mut out);
         Ok(out)

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Filter maths, the filter chain under live changes, and the resampler.
 
-use notchedmusic::dsp::{Chain, Coefs, biquad};
 use notchedmusic::dsp::resample::Resampler;
+use notchedmusic::dsp::{Chain, Coefs, biquad};
 
 const FS: f64 = 48_000.0;
 
@@ -50,11 +50,17 @@ fn a_notch_is_deep_and_narrow() {
     println!("notch 4k Q2.8: {at:.1} dB at f0, {octave:.3} dB one octave away");
     assert!(at < -100.0, "notch is only {at:.1} dB deep");
     // A Q of 2.8 is wide: one octave away there is still a audible shoulder.
-    assert!(octave.abs() < 0.3, "one octave away should be near flat, got {octave:.3}");
-    let (low, high) = biquad::crossings_db(&[c], FS, biquad::NOTCH_LEVEL_DB, 4000.0, 20.0, 20_000.0)
-        .unwrap();
+    assert!(
+        octave.abs() < 0.3,
+        "one octave away should be near flat, got {octave:.3}"
+    );
+    let (low, high) =
+        biquad::crossings_db(&[c], FS, biquad::NOTCH_LEVEL_DB, 4000.0, 20.0, 20_000.0).unwrap();
     println!("−3 dB width: {low:.0} … {high:.0} Hz");
-    assert!(low < 3400.0 && high > 4700.0, "notch too narrow: {low}…{high}");
+    assert!(
+        low < 3400.0 && high > 4700.0,
+        "notch too narrow: {low}…{high}"
+    );
 }
 
 #[test]
@@ -94,7 +100,10 @@ fn the_chain_is_a_plain_cascade_of_its_sections() {
         }
     }
     println!("chain vs. direct cascade, worst difference: {worst:e}");
-    assert!(worst < 1e-5, "chain differs from the plain cascade by {worst}");
+    assert!(
+        worst < 1e-5,
+        "chain differs from the plain cascade by {worst}"
+    );
 }
 
 /// Straight df2T over interleaved stereo, only the first channel matters but we
@@ -179,7 +188,11 @@ fn switching_filters_live_works_and_stays_quiet() {
 
     let in_faded = run_in(288); // 6 ms, what the app uses
     println!("notch switched in: {:.1} dB down", in_faded.0);
-    assert!(in_faded.0 > 100.0, "the tone did not disappear ({:.1} dB)", in_faded.0);
+    assert!(
+        in_faded.0 > 100.0,
+        "the tone did not disappear ({:.1} dB)",
+        in_faded.0
+    );
 
     let soft = run_out(288);
     let hard = run_out(0);
@@ -217,10 +230,16 @@ fn the_resampler_keeps_the_length_and_blocks_aliasing() {
     let expected = frames as f64 * 48_000.0 / 44_100.0;
     let got = out.len() as f64 / 2.0;
     println!("44.1k -> 48k: {got:.0} frames, expected about {expected:.0}");
-    assert!((got - expected).abs() < 0.02 * expected, "wrong length {got}");
+    assert!(
+        (got - expected).abs() < 0.02 * expected,
+        "wrong length {got}"
+    );
     let level = goertzel(&mono(&out[4096..]), 1_000.0);
     println!("level of the 1 kHz tone after upsampling: {level:.4}");
-    assert!((level - 1.0).abs() < 0.02, "upsampling changed the level to {level}");
+    assert!(
+        (level - 1.0).abs() < 0.02,
+        "upsampling changed the level to {level}"
+    );
 
     // Downsampling must throw away what would fold back: a tone close to the
     // new Nyquist limit has to be gone afterwards.
@@ -241,11 +260,17 @@ fn the_resampler_keeps_the_length_and_blocks_aliasing() {
 
 #[test]
 fn impossible_filters_are_refused() {
-    assert!(biquad::notch(1000.0, FS, 1.0e9).is_err(), "Q 1e9 was accepted");
+    assert!(
+        biquad::notch(1000.0, FS, 1.0e9).is_err(),
+        "Q 1e9 was accepted"
+    );
     assert!(biquad::notch(0.0, FS, 1.0).is_err(), "0 Hz was accepted");
     assert!(
         biquad::notch(30_000.0, FS, 1.0).is_err(),
         "above Nyquist was accepted"
     );
-    assert!(biquad::bell(1000.0, FS, 1.0, 120.0).is_err(), "+120 dB accepted");
+    assert!(
+        biquad::bell(1000.0, FS, 1.0, 120.0).is_err(),
+        "+120 dB accepted"
+    );
 }

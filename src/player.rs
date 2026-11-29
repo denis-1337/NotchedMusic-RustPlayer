@@ -28,11 +28,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::audio::device::{AudioCore, OFFERED_RATES, Sink, list_devices};
 use crate::audio::ring::{Reader, Writer, ring};
-use std::sync::atomic::{AtomicBool, Ordering};
 use crate::decode::{self, Decoded};
 use crate::dsp::Meter;
 use crate::dsp::pump::ProbeSettings;
 use crate::presets::Preset;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// How much audio the ring should hold: long enough that a scheduler hiccup
 /// stays inaudible, short enough that a knob move is heard immediately.
@@ -186,10 +186,7 @@ impl Default for Shared {
 }
 
 enum Cmd {
-    Add {
-        paths: Vec<PathBuf>,
-        autoplay: bool,
-    },
+    Add { paths: Vec<PathBuf>, autoplay: bool },
     Clear,
     PlayIndex(usize),
     Pause,
@@ -483,7 +480,9 @@ impl Feeder {
         } else {
             State::Stopped
         };
-        let consumed = self.written.saturating_sub((self.capacity - self.writer.free()) as u64);
+        let consumed = self
+            .written
+            .saturating_sub((self.capacity - self.writer.free()) as u64);
         st.position = consumed as f64 / self.rate.max(1.0);
         st.duration = self
             .decoded
@@ -493,7 +492,9 @@ impl Feeder {
         st.fill_frames = self.capacity - self.writer.free();
         if let Ok(core) = self.core.lock() {
             st.underruns = core.underruns.load(std::sync::atomic::Ordering::Relaxed);
-            st.missing_frames = core.missing_frames.load(std::sync::atomic::Ordering::Relaxed);
+            st.missing_frames = core
+                .missing_frames
+                .load(std::sync::atomic::Ordering::Relaxed);
         }
     }
 }
@@ -717,8 +718,12 @@ impl Player {
             return 0;
         }
         let n = files.len();
-        self.tracks.extend(files.iter().cloned().map(Track::from_path));
-        self.send(Cmd::Add { paths: files, autoplay });
+        self.tracks
+            .extend(files.iter().cloned().map(Track::from_path));
+        self.send(Cmd::Add {
+            paths: files,
+            autoplay,
+        });
         n
     }
 
@@ -867,11 +872,7 @@ impl Player {
         if self.tracks.is_empty() {
             return;
         }
-        let cur = if st.index >= 0 {
-            st.index as usize
-        } else {
-            0
-        };
+        let cur = if st.index >= 0 { st.index as usize } else { 0 };
         self.play_index((cur + 1) % self.tracks.len());
     }
 
@@ -880,11 +881,7 @@ impl Player {
         if self.tracks.is_empty() {
             return;
         }
-        let cur = if st.index >= 0 {
-            st.index as usize
-        } else {
-            0
-        };
+        let cur = if st.index >= 0 { st.index as usize } else { 0 };
         // Like every other player: restart if we are already past 3 seconds.
         if st.position > 3.0 {
             self.seek(0.0);
@@ -901,7 +898,11 @@ impl Player {
     /// Remember a band and hand it to the output if one is open.  The filter is
     /// validated here, so a wrong value is reported even while no sound card is
     /// running.
-    pub fn set_band(&self, index: usize, band: &crate::dsp::Band) -> Result<(), crate::dsp::EqError> {
+    pub fn set_band(
+        &self,
+        index: usize,
+        band: &crate::dsp::Band,
+    ) -> Result<(), crate::dsp::EqError> {
         if index >= crate::dsp::N_BANDS {
             return Err(crate::dsp::EqError::BadIndex(index));
         }

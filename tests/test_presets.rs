@@ -3,7 +3,7 @@
 //! earlier versions, and the user preset directory.
 
 use notchedmusic::dsp::{Band, FilterKind, N_BANDS};
-use notchedmusic::presets::{Preset, DEFAULT_NOTCH_FREQ, DEFAULT_NOTCH_Q, LAST_SETTINGS_NAME};
+use notchedmusic::presets::{DEFAULT_NOTCH_FREQ, DEFAULT_NOTCH_Q, LAST_SETTINGS_NAME, Preset};
 
 #[test]
 fn the_factory_preset_is_the_deep_single_notch() {
@@ -92,7 +92,10 @@ fn last_settings_land_in_the_named_file() {
     p.name = "Eigener".into();
     p.bands[0].freq = 6300.0;
     let written = presets_write(&p);
-    assert!(written, "writing last settings must work in a temp directory");
+    assert!(
+        written,
+        "writing last settings must work in a temp directory"
+    );
     let back = notchedmusic::presets::load_last_settings().expect("last settings must be readable");
     assert_eq!(back.name, LAST_SETTINGS_NAME);
     assert_eq!(back.bands[0].freq, 6300.0);

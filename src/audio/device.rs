@@ -13,9 +13,9 @@
 //! long — the GUI locks the core only to hand over coefficients or settings,
 //! which is microseconds and only happens when the user touches something.
 
+use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -121,7 +121,10 @@ struct QuietStderr {
 
 impl QuietStderr {
     fn new() -> Option<QuietStderr> {
-        let null = std::fs::OpenOptions::new().write(true).open("/dev/null").ok()?;
+        let null = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/null")
+            .ok()?;
         let saved = unsafe { libc::dup(2) };
         if saved < 0 {
             return None;
@@ -279,7 +282,11 @@ fn choose_config(
                 score += 2;
             }
             let cfg = c.with_sample_rate(wanted_rate).config();
-            if fallback.as_ref().map(|(s, _, _)| score > *s).unwrap_or(true) {
+            if fallback
+                .as_ref()
+                .map(|(s, _, _)| score > *s)
+                .unwrap_or(true)
+            {
                 fallback = Some((score, cfg, fmt));
             }
         }
@@ -296,7 +303,9 @@ fn choose_config(
 /// jitter, and a big card buffer would only add latency.
 fn buffer_for(supported: &SupportedBufferSize) -> BufferSize {
     match supported {
-        SupportedBufferSize::Range { min, max } => BufferSize::Fixed((*min).clamp(64, 1024).min(*max)),
+        SupportedBufferSize::Range { min, max } => {
+            BufferSize::Fixed((*min).clamp(64, 1024).min(*max))
+        }
         SupportedBufferSize::Unknown => BufferSize::Default,
     }
 }
@@ -357,10 +366,12 @@ impl Sink {
             Ok(pair) => pair,
             Err(_) => {
                 // The device does not list the rate but may still accept it.
-                let cfg = device.default_output_config().map_err(|e| AudioError::Config {
-                    device: device_name.clone(),
-                    why: e.to_string(),
-                })?;
+                let cfg = device
+                    .default_output_config()
+                    .map_err(|e| AudioError::Config {
+                        device: device_name.clone(),
+                        why: e.to_string(),
+                    })?;
                 (cfg.config(), cfg.sample_format())
             }
         };

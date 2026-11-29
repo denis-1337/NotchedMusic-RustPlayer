@@ -7,9 +7,9 @@
 //! `self.status` (a snapshot taken from the player 10–20 times a second).
 
 use std::collections::HashMap;
-use std::sync::mpsc::{Receiver, Sender, channel};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use eframe::CreationContext;
@@ -27,9 +27,26 @@ use crate::{PROJECT_URL, VERSION};
 /// Skip length of the ← / → keys, in seconds.
 const SEEK_SEC: f64 = 5.0;
 
+/// Smallest window the shell will accept.  The layout is built to survive this:
+/// sliders and hints step aside, the rows wrap, and the playlist can be hidden.
+pub const MIN_WINDOW: [f32; 2] = [520.0, 400.0];
+
+/// Whether the three filter panels have to give up their sliders and hints.
+///
+/// Each panel needs about 215 px to show a logarithmic frequency slider plus a
+/// Q slider plus the bandwidth readout; below that the widgets would be squeezed
+/// to nothing useful, so the numeric fields carry on alone.  `sliders_on` is the
+/// user's switch in the View menu.
+pub fn filters_narrow(available_width: f32, sliders_on: bool) -> bool {
+    !sliders_on || available_width / (crate::dsp::N_BANDS as f32) < 185.0
+}
+
 // --------------------------------------------------------------- settings ---
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+// Older `settings.json` files simply do not have the newer keys, and they must
+// still load — a missing field falls back to the default below.
+#[serde(default)]
 pub struct Settings {
     pub device_id: Option<String>,
     pub rate: u32,
@@ -38,6 +55,10 @@ pub struct Settings {
     pub window: [f32; 2],
     pub last_dir: String,
     pub preset: String,
+    /// Show the playlist panel on the left (`Ctrl+P`).
+    pub show_playlist: bool,
+    /// Show sliders in the filter panels; off automatically when narrow.
+    pub sliders: bool,
 }
 
 impl Default for Settings {
@@ -50,6 +71,8 @@ impl Default for Settings {
             window: [1200.0, 780.0],
             last_dir: default_music_dir(),
             preset: String::new(),
+            show_playlist: true,
+            sliders: true,
         }
     }
 }
@@ -147,7 +170,6 @@ struct Browse {
 
 impl App {
     pub fn new(
-        cc: &CreationContext,
         paths: Vec<PathBuf>,
         preset: Option<String>,
         mut output: Output,
@@ -253,7 +275,6 @@ impl App {
         if !paths.is_empty() {
             app.add_paths(&paths);
         }
-        let _ = cc;
         app
     }
 
@@ -417,7 +438,11 @@ impl App {
                 self.saved_at = None;
             }
         }
-        if self.dirty_since.map(|a| a.elapsed() > Duration::from_millis(900)).unwrap_or(false) {
+        if self
+            .dirty_since
+            .map(|a| a.elapsed() > Duration::from_millis(900))
+            .unwrap_or(false)
+        {
             self.save_now();
         }
         let every = if self.status.state == State::Playing {
@@ -503,6 +528,17 @@ impl App {
             }
             return;
         }
+        // Ctrl+P: the playlist is the first thing to go when the window is small.
+        if pressed(Key::P, true, false, false) {
+            self.settings.show_playlist = !self.settings.show_playlist;
+            self.touch();
+            self.flash(if self.settings.show_playlist {
+                "playlist shown"
+            } else {
+                "playlist hidden  (Ctrl+P brings it back)"
+            });
+            return;
+        }
         // Ctrl+Shift+S: store the current filters as a preset.
         if pressed(Key::S, true, false, true) {
             let start = self.active_preset.clone();
@@ -556,7 +592,11 @@ impl App {
         } else if pressed(Key::B, false, false, false) {
             let on = !self.player.bypass();
             self.player.set_bypass(on);
-            self.flash(if on { "filters bypassed" } else { "filters active" });
+            self.flash(if on {
+                "filters bypassed"
+            } else {
+                "filters active"
+            });
         } else if pressed(Key::R, false, false, false) {
             let next = match self.player.repeat() {
                 Repeat::None => Repeat::All,
@@ -576,7 +616,10 @@ impl App {
         } else if pressed(Key::Home, false, false, false) {
             self.player.seek(0.0);
         } else {
-            for (n, key) in [0usize, 1, 2].into_iter().zip([Key::Num1, Key::Num2, Key::Num3]) {
+            for (n, key) in [0usize, 1, 2]
+                .into_iter()
+                .zip([Key::Num1, Key::Num2, Key::Num3])
+            {
                 if pressed(key, false, false, false) {
                     self.selected = n;
                 }
@@ -693,11 +736,7 @@ impl App {
             ui.menu_button("Filters", |ui| {
                 for i in 0..N_BANDS {
                     let mut enabled = self.bands[i].enabled;
-                    let label = format!(
-                        "Filter {} — {}",
-                        i + 1,
-                        self.bands[i].kind.label()
-                    );
+                    let label = format!("Filter {} — {}", i + 1, self.bands[i].kind.label());
                     if ui.checkbox(&mut enabled, label).changed() {
                         let mut b = self.bands[i];
                         b.enabled = enabled;
@@ -729,6 +768,36 @@ impl App {
                     }
                     ui.close();
                 }
+            });
+
+            ui.menu_button("View", |ui| {
+                let mut show = self.settings.show_playlist;
+                if ui
+                    .checkbox(&mut show, "Playlist        Ctrl+P")
+                    .on_hover_text("The list on the left")
+                    .changed()
+                {
+                    self.settings.show_playlist = show;
+                    self.touch();
+                }
+                let mut sliders = self.settings.sliders;
+                if ui
+                    .checkbox(&mut sliders, "Sliders in the filters")
+                    .on_hover_text("Turned off by itself when the window is narrow")
+                    .changed()
+                {
+                    self.settings.sliders = sliders;
+                    self.touch();
+                }
+                ui.separator();
+                ui.label(
+                    RichText::new(
+                        "The window goes down to 520 × 400.  Drag the bar between\
+playlist and curve to move it, and pull the window's edge to resize.",
+                    )
+                    .weak()
+                    .size(11.0),
+                );
             });
 
             ui.menu_button("Presets", |ui| {
@@ -782,7 +851,9 @@ impl App {
                 let mut pick: Option<Option<String>> = None;
                 let mut rate: Option<u32> = None;
                 for d in &devices {
-                    let mark = if d.id == cur_id.clone().unwrap_or_default() || (cur_id.is_none() && d.is_default) {
+                    let mark = if d.id == cur_id.clone().unwrap_or_default()
+                        || (cur_id.is_none() && d.is_default)
+                    {
                         "*"
                     } else {
                         " "
@@ -846,61 +917,125 @@ impl App {
         });
     }
 
-    fn transport(&mut self, ui: &mut Ui) {
+    fn transport(&mut self, ui: &mut Ui, tight: bool) {
         let st = self.status.clone();
-        ui.horizontal(|ui| {
-            if ui.button("|<  prev").on_hover_text("Ctrl+Left").clicked() {
-                self.player.prev();
-            }
-            let playing = st.state == State::Playing;
-            let label = if playing { "|| pause" } else { ">  play" };
-            if ui.add(egui::Button::new(RichText::new(label).strong())).clicked() {
-                self.player.toggle_play();
-            }
-            if ui.button("[ ] stop").on_hover_text("Esc").clicked() {
-                self.player.stop();
-            }
-            if ui.button("next  >|").on_hover_text("Ctrl+Right").clicked() {
-                self.player.next();
-            }
-            ui.separator();
-            let mut pos = st.position;
-            let dur = st.duration.max(0.0);
-            let slider = ui.add_enabled(
-                dur > 0.0,
-                egui::Slider::new(&mut pos, 0.0..=dur.max(0.001))
-                    .show_value(false)
-                    .text(fmt_time(st.position))
-                    .suffix(format!(" / {}", fmt_time(dur))),
-            );
-            if slider.changed() {
-                self.player.seek(pos);
-            }
-            ui.separator();
-            let mut db = 20.0 * (self.player.volume().max(1e-6)).log10();
-            let vol = ui.add(
+        // Below 720 px the row is split in two by hand (the panel is told the
+        // matching height in `paint`); wrapping would report one row of height.
+        if tight {
+            ui.horizontal(|ui| {
+                self.transport_buttons(ui, &st, true);
+                ui.separator();
+                self.transport_seek(ui, &st);
+            });
+            ui.horizontal(|ui| self.transport_volume(ui, tight));
+        } else {
+            ui.horizontal(|ui| {
+                self.transport_buttons(ui, &st, false);
+                ui.separator();
+                self.transport_seek(ui, &st);
+                ui.separator();
+                self.transport_volume(ui, tight);
+            });
+        }
+    }
+
+    fn transport_buttons(&mut self, ui: &mut Ui, st: &Status, tight: bool) {
+        let _ = st;
+        if ui
+            .button(if tight { "prev" } else { "|<  prev" })
+            .on_hover_text("Ctrl+Left")
+            .clicked()
+        {
+            self.player.prev();
+        }
+        let playing = self.status.state == State::Playing;
+        let label = match (playing, tight) {
+            (true, false) => "|| pause",
+            (true, true) => "pause",
+            (false, false) => ">  play",
+            (false, true) => "play",
+        };
+        if ui
+            .add(egui::Button::new(RichText::new(label).strong()))
+            .clicked()
+        {
+            self.player.toggle_play();
+        }
+        if ui
+            .button(if tight { "stop" } else { "[ ] stop" })
+            .on_hover_text("Esc")
+            .clicked()
+        {
+            self.player.stop();
+        }
+        if ui
+            .button(if tight { "next" } else { "next  >|" })
+            .on_hover_text("Ctrl+Right")
+            .clicked()
+        {
+            self.player.next();
+        }
+    }
+
+    fn transport_seek(&mut self, ui: &mut Ui, st: &Status) {
+        let mut pos = st.position;
+        let dur = st.duration.max(0.0);
+        let slider = ui.add_enabled(
+            dur > 0.0,
+            egui::Slider::new(&mut pos, 0.0..=dur.max(0.001))
+                .show_value(false)
+                .text(fmt_time(st.position))
+                .suffix(format!(" / {}", fmt_time(dur))),
+        );
+        if slider.changed() {
+            self.player.seek(pos);
+        }
+    }
+
+    fn transport_volume(&mut self, ui: &mut Ui, tight: bool) {
+        let mut db = 20.0 * (self.player.volume().max(1e-6)).log10();
+        let vol = if tight {
+            // A slider squeezed to 60 px cannot be set to a tenth of a dB.
+            ui.add(
+                egui::DragValue::new(&mut db)
+                    .speed(0.5)
+                    .range(-60.0..=6.0)
+                    .min_decimals(1)
+                    .max_decimals(1)
+                    .suffix(" dB"),
+            )
+        } else {
+            ui.add(
                 egui::Slider::new(&mut db, -60.0..=6.0)
                     .text("volume")
                     .suffix(" dB")
                     .custom_formatter(|v, _| format!("{v:+.1}")),
-            );
-            if vol.changed() {
-                self.muted = false;
-                self.player.set_volume_db(db);
-                self.touch();
-            }
-            let mute_label = if self.muted { "muted" } else { "mute" };
-            if ui.checkbox(&mut self.muted, mute_label).on_hover_text("M").changed() {
-                self.toggle_mute();
-            }
-        });
+            )
+        };
+        if vol.changed() {
+            self.muted = false;
+            self.player.set_volume_db(db);
+            self.touch();
+        }
+        let mute_label = if self.muted { "muted" } else { "mute" };
+        if ui
+            .checkbox(&mut self.muted, mute_label)
+            .on_hover_text("M")
+            .changed()
+        {
+            self.toggle_mute();
+        }
     }
 
     fn playlist(&mut self, ui: &mut Ui) {
         let mut play_row: Option<usize> = None;
         let mut move_cmd: Option<(usize, usize)> = None;
-        ui.horizontal(|ui| {
-            if ui.button("Add…").on_hover_text("Ctrl+O — or drop files anywhere").clicked() {
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button("Add…")
+                .on_hover_text("Ctrl+O — or drop files anywhere")
+                .clicked()
+            {
                 self.browse = Some(Browse {
                     dir: PathBuf::from(self.settings.last_dir.clone()),
                 });
@@ -929,7 +1064,6 @@ impl App {
             });
         });
         ui.separator();
-
         let current = self.status.index;
         let sel = self.sel_row;
         ScrollArea::vertical()
@@ -960,7 +1094,7 @@ impl App {
         }
     }
 
-    fn band_panels(&mut self, ui: &mut Ui) {
+    fn band_panels(&mut self, ui: &mut Ui, width: f32) {
         let mut events: Vec<(usize, Band)> = Vec::new();
         let mut select: Option<usize> = None;
         let selected = self.selected;
@@ -968,126 +1102,165 @@ impl App {
         let bands: Vec<Band> = self.bands.to_vec();
         let alt = ui.input(|i| i.modifiers.alt);
         let fine = if alt { 0.01 } else { 1.0 };
-        // Columns, not a horizontal row: each column clips and wraps its own
-        // text, so a narrow window never paints one filter on top of the next.
-        ui.columns(N_BANDS, |columns| {
-            for (i, column) in columns.iter_mut().enumerate() {
-                let mut band = bands[i];
-                let before = band;
-                egui::Frame::group(column.style())
-                    .fill(if i == selected {
-                        Color32::from_rgb(40, 46, 58)
-                    } else {
-                        Color32::from_rgb(26, 28, 34)
-                    })
-                    .inner_margin(8.0)
-                    .show(column, |ui| {
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add(egui::Label::new(
-                                    RichText::new(format!("Filter {}", i + 1))
-                                        .strong()
-                                        .color(band_color(i)),
-                                ))
-                                .clicked()
-                            {
-                                select = Some(i);
-                            }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.checkbox(&mut band.enabled, "")
-                                        .on_hover_text("filter on/off");
-                                },
-                            );
-                        });
-                        ui.separator();
-
-                        let kind0 = band.kind;
-                        egui::ComboBox::from_id_salt(("kind", i))
-                            .selected_text(kind0.label())
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut band.kind,
-                                    FilterKind::Notch,
-                                    "Notch (cut out a tone)",
-                                );
-                                ui.selectable_value(
-                                    &mut band.kind,
-                                    FilterKind::Bell,
-                                    "Bell (soften or boost a band)",
+        let narrow = filters_narrow(width, self.settings.sliders);
+        // A ComboBox measures itself against its longest entry
+        // ("Bell (soften or boost a band)" = 190 px), which pushed the third
+        // frame out of the window.
+        let combo_w = if narrow { 72.0 } else { 100.0 };
+        // Two rows when three columns would be too narrow: at 115 px a filter
+        // does nothing but stack widgets on top of each other.
+        let per_row = if narrow { 2 } else { N_BANDS };
+        let mut slots: Vec<usize> = (0..N_BANDS).collect();
+        while !slots.is_empty() {
+            let row: Vec<usize> = slots.drain(..per_row.min(slots.len())).collect();
+            let count = row.len();
+            ui.columns(count, |columns| {
+                for (column, i) in columns.iter_mut().zip(row) {
+                    let mut band = bands[i];
+                    let before = band;
+                    egui::Frame::group(column.style())
+                        .fill(if i == selected {
+                            Color32::from_rgb(40, 46, 58)
+                        } else {
+                            Color32::from_rgb(26, 28, 34)
+                        })
+                        .inner_margin(if narrow { 6.0 } else { 8.0 })
+                        .show(column, |ui| {
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(egui::Label::new(
+                                        RichText::new(format!("Filter {}", i + 1))
+                                            .strong()
+                                            .color(band_color(i)),
+                                    ))
+                                    .clicked()
+                                {
+                                    select = Some(i);
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.checkbox(&mut band.enabled, "")
+                                            .on_hover_text("filter on/off");
+                                    },
                                 );
                             });
+                            ui.separator();
 
-                        ui.horizontal(|ui| {
-                            ui.label("freq");
-                            ui.add(
-                                egui::DragValue::new(&mut band.freq)
-                                    .speed(fine)
-                                    .suffix(" Hz")
-                                    .min_decimals(2)
-                                    .max_decimals(2)
-                                    .range(1.0..=limit),
-                            )
-                            .on_hover_text("drag, or type a value\nhold Alt for 0.01 Hz steps");
-                        });
-                        ui.add(
-                            egui::Slider::new(&mut band.freq, 20.0..=limit)
-                                .logarithmic(true)
-                                .show_value(false),
-                        );
-
-                        let bw = band.bandwidth_hz();
-                        let width_hint = if bw.is_finite() && bw > 0.0 {
-                            format!("width ≈ {}", fmt_hz(bw))
-                        } else {
-                            "width".to_string()
-                        };
-                        ui.horizontal(|ui| {
-                            ui.label("Q");
-                            ui.add(
-                                egui::DragValue::new(&mut band.q)
-                                    .speed(0.05)
-                                    .range(0.05..=200.0)
-                                    .min_decimals(2)
-                                    .max_decimals(3),
-                            );
-                            ui.label(RichText::new(&width_hint).weak().size(11.0));
-                        });
-                        ui.add(egui::Slider::new(&mut band.q, 0.05..=48.0));
-
-                        ui.horizontal(|ui| {
-                            ui.label("order");
-                            egui::ComboBox::from_id_salt(("order", i))
-                                .selected_text(format!("{}x", band.order))
+                            let kind0 = band.kind;
+                            egui::ComboBox::from_id_salt(("kind", i))
+                                .width(combo_w)
+                                .selected_text(kind0.label())
                                 .show_ui(ui, |ui| {
-                                    for o in 1..=MAX_ORDER {
-                                        ui.selectable_value(&mut band.order, o, format!("{o}x"));
-                                    }
+                                    ui.selectable_value(
+                                        &mut band.kind,
+                                        FilterKind::Notch,
+                                        "Notch (cut out a tone)",
+                                    );
+                                    ui.selectable_value(
+                                        &mut band.kind,
+                                        FilterKind::Bell,
+                                        "Bell (soften or boost a band)",
+                                    );
                                 });
-                        });
-                        let hint = if band.kind == FilterKind::Bell {
-                            "bell: gain sets the level, order the width"
-                        } else {
-                            "notch: order sets the depth"
-                        };
-                        ui.label(RichText::new(hint).weak().size(11.0));
 
-                        let bell = band.kind == FilterKind::Bell;
-                        ui.add_enabled_ui(bell, |ui| {
-                            ui.add(
-                                egui::Slider::new(&mut band.gain_db, -48.0..=48.0)
-                                    .text("gain")
-                                    .suffix(" dB")
-                                    .show_value(false),
-                            );
+                            ui.horizontal(|ui| {
+                                ui.label("freq");
+                                ui.add(
+                                    egui::DragValue::new(&mut band.freq)
+                                        .speed(fine)
+                                        .suffix(" Hz")
+                                        .min_decimals(2)
+                                        .max_decimals(2)
+                                        .range(1.0..=limit),
+                                )
+                                .on_hover_text("drag, or type a value\nhold Alt for 0.01 Hz steps");
+                            });
+                            if !narrow {
+                                ui.add(
+                                    egui::Slider::new(&mut band.freq, 20.0..=limit)
+                                        .logarithmic(true)
+                                        .show_value(false),
+                                );
+                            }
+
+                            let bw = band.bandwidth_hz();
+                            let width_hint = if bw.is_finite() && bw > 0.0 {
+                                format!("width ≈ {}", fmt_hz(bw))
+                            } else {
+                                "width".to_string()
+                            };
+                            ui.horizontal(|ui| {
+                                ui.label("Q");
+                                ui.add(
+                                    egui::DragValue::new(&mut band.q)
+                                        .speed(0.05)
+                                        .range(0.05..=200.0)
+                                        .min_decimals(2)
+                                        .max_decimals(3),
+                                );
+                                if !narrow {
+                                    ui.label(RichText::new(&width_hint).weak().size(11.0));
+                                }
+                            });
+                            if !narrow {
+                                ui.add(egui::Slider::new(&mut band.q, 0.05..=48.0));
+                            }
+
+                            ui.horizontal(|ui| {
+                                ui.label("order");
+                                egui::ComboBox::from_id_salt(("order", i))
+                                    .width(combo_w)
+                                    .selected_text(format!("{}x", band.order))
+                                    .show_ui(ui, |ui| {
+                                        for o in 1..=MAX_ORDER {
+                                            ui.selectable_value(
+                                                &mut band.order,
+                                                o,
+                                                format!("{o}x"),
+                                            );
+                                        }
+                                    });
+                            });
+                            let hint = if band.kind == FilterKind::Bell {
+                                "bell: gain sets the level, order the width"
+                            } else {
+                                "notch: order sets the depth"
+                            };
+                            if !narrow {
+                                ui.label(RichText::new(hint).weak().size(11.0));
+                            }
+
+                            let bell = band.kind == FilterKind::Bell;
+                            ui.add_enabled_ui(bell, |ui| {
+                                if narrow {
+                                    // A slider this thin cannot be set to a tenth of a
+                                    // dB, so the number takes over.
+                                    ui.horizontal(|ui| {
+                                        ui.label("gain");
+                                        ui.add(
+                                            egui::DragValue::new(&mut band.gain_db)
+                                                .speed(0.5)
+                                                .range(-48.0..=48.0)
+                                                .suffix(" dB"),
+                                        );
+                                    });
+                                } else {
+                                    ui.add(
+                                        egui::Slider::new(&mut band.gain_db, -48.0..=48.0)
+                                            .text("gain")
+                                            .suffix(" dB")
+                                            .show_value(false),
+                                    );
+                                }
+                            });
                         });
-                    });
-                if band != before {
-                    events.push((i, band));
+                    if band != before {
+                        events.push((i, band));
+                    }
                 }
-            }
-        });
+            });
+        }
         for (i, band) in events {
             self.apply_band(i, band);
         }
@@ -1100,9 +1273,15 @@ impl App {
         let mut probe = self.player.probe();
         let before = probe;
         let mut copy_to_filter = false;
+        let tight = ui.available_width() < 640.0;
         egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Probe tone — find the frequency that bothers you").strong());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(if tight {
+                    "Probe tone"
+                } else {
+                    "Probe tone — find the frequency that bothers you"
+                })
+                .strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .button("Copy to filter")
@@ -1113,7 +1292,7 @@ impl App {
                     }
                 });
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.checkbox(&mut probe.enabled, "on");
                 let alt = ui.input(|i| i.modifiers.alt);
                 let fine = if alt { 0.01 } else { 1.0 };
@@ -1125,15 +1304,15 @@ impl App {
                         .max_decimals(2)
                         .range(20.0..=20000.0),
                 );
-                ui.add(egui::Slider::new(&mut probe.freq, 20.0..=20000.0).logarithmic(true));
+                if !tight {
+                    ui.add(egui::Slider::new(&mut probe.freq, 20.0..=20000.0).logarithmic(true));
+                }
                 ui.add(
                     egui::Slider::new(&mut probe.level_db, -60.0..=0.0)
                         .text("level")
                         .suffix(" dBFS"),
                 );
             });
-            let target = plot::fmt_freq(probe.freq);
-            let _ = target;
             ui.label(
                 RichText::new(
                     "Turn it on and sweep: the tone gets loudest where your notch has to sit. Then copy it into filter 1 and raise the order until it disappears.",
@@ -1156,49 +1335,89 @@ impl App {
         }
     }
 
-    fn status_bar(&mut self, ui: &mut Ui) {
+    fn status_bar(&mut self, ui: &mut Ui, tight: bool) {
         let st = self.status.clone();
-        ui.horizontal(|ui| {
-            let state = match st.state {
-                State::Playing => "playing",
-                State::Paused => "paused",
-                State::Stopped => "stopped",
-            };
-            ui.label(format!(
-                "{state}  ·  {} / {}",
-                if st.index >= 0 {
-                    (st.index + 1).to_string()
-                } else {
-                    "–".into()
-                },
-                self.tracks.len()
-            ));
-            ui.label(format!("{} Hz", st.sample_rate.max(0.0) as u32));
-            ui.label(truncate(&st.device, 34));
-            if st.decoding {
-                ui.label(RichText::new("decoding…").weak());
-            }
-            ui.label(format!("buffer {:.0} ms", self.player.fill_seconds() * 1000.0));
-            if st.underruns > 0 {
-                ui.label(
-                    RichText::new(format!("{} dropouts", st.underruns))
-                        .color(Color32::from_rgb(250, 190, 90)),
-                );
-            }
-            ui.separator();
-            plot::level_bar(ui, 140.0, 12.0, st.level.peak, st.level.rms);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if let Some(e) = &self.error {
-                    ui.label(RichText::new(truncate(e, 90)).color(Color32::from_rgb(255, 110, 110)));
-                } else if self.saved_at.is_some() {
-                    ui.label(RichText::new("settings stored").weak());
-                } else if !self.flash.is_empty() {
-                    ui.label(RichText::new(&self.flash).weak());
-                } else {
-                    ui.label(RichText::new("<- / ->  5 s · Space plays · Alt = fine steps · F1 help").weak());
-                }
+        if tight {
+            ui.horizontal(|ui| {
+                self.status_facts(ui, &st, tight);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    self.status_message(ui, true);
+                });
             });
-        });
+            ui.horizontal(|ui| self.status_meter(ui, &st, tight));
+        } else {
+            ui.horizontal(|ui| {
+                self.status_facts(ui, &st, tight);
+                ui.separator();
+                self.status_meter(ui, &st, tight);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    self.status_message(ui, false);
+                });
+            });
+        }
+    }
+
+    fn status_facts(&self, ui: &mut Ui, st: &Status, tight: bool) {
+        let state = match st.state {
+            State::Playing => "playing",
+            State::Paused => "paused",
+            State::Stopped => "stopped",
+        };
+        ui.label(format!(
+            "{state}  ·  {} / {}",
+            if st.index >= 0 {
+                (st.index + 1).to_string()
+            } else {
+                "\u{2013}".into()
+            },
+            self.tracks.len()
+        ));
+        if !tight {
+            ui.label(format!("{} Hz", st.sample_rate.max(0.0) as u32));
+        }
+        ui.label(truncate(&st.device, if tight { 12 } else { 34 }));
+        if st.decoding {
+            ui.label(RichText::new("decoding…").weak());
+        }
+    }
+
+    fn status_meter(&self, ui: &mut Ui, st: &Status, tight: bool) {
+        ui.label(format!(
+            "buffer {:.0} ms",
+            self.player.fill_seconds() * 1000.0
+        ));
+        if st.underruns > 0 {
+            ui.label(
+                RichText::new(format!("{} dropouts", st.underruns))
+                    .color(Color32::from_rgb(250, 190, 90)),
+            );
+        }
+        plot::level_bar(
+            ui,
+            if tight { 90.0 } else { 140.0 },
+            12.0,
+            st.level.peak,
+            st.level.rms,
+        );
+    }
+
+    fn status_message(&self, ui: &mut Ui, tight: bool) {
+        if let Some(e) = &self.error {
+            ui.label(
+                RichText::new(truncate(e, if tight { 30 } else { 90 }))
+                    .color(Color32::from_rgb(255, 110, 110)),
+            );
+        } else if self.saved_at.is_some() {
+            ui.label(RichText::new("settings stored").weak());
+        } else if !self.flash.is_empty() {
+            ui.label(RichText::new(&self.flash).weak());
+        } else if tight || ui.available_width() < 340.0 {
+            ui.label(RichText::new("F1 help").weak());
+        } else {
+            ui.label(
+                RichText::new("<- / ->  5 s · Space plays · Alt = fine steps · F1 help").weak(),
+            );
+        }
     }
 
     // ------------------------------------------------------------- dialogs --
@@ -1258,79 +1477,78 @@ impl App {
             let mut all_here = false;
             let mut path_text_changed = false;
             Window::new("Add audio")
-            .open(&mut { true })
-            .default_size(vec2(560.0, 420.0))
-            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .show(ctx, |ui| {
-                ui.set_width(540.0);
-                let mut text = browse.dir.display().to_string();
-                ui.horizontal(|ui| {
-                    ui.label("folder");
-                    let r = ui.add(TextEdit::singleline(&mut text).desired_width(400.0));
-                    if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                        path_text_changed = true;
-                    }
-                    if ui.button("go").clicked() {
-                        path_text_changed = true;
-                    }
-                });
-                if path_text_changed {
-                    let p = expand_tilde(text.trim());
-                    if p.is_dir() {
-                        open_dir = Some(p);
-                    } else {
-                        open_dir = p.parent().map(|d| d.to_path_buf());
-                    }
-                }
-                let dir = browse.dir.clone();
-                if ui.button("..  parent folder").clicked() {
-                    if let Some(p) = dir.parent() {
-                        open_dir = Some(p.to_path_buf());
-                    }
-                }
-                ui.separator();
-                ScrollArea::vertical()
-                    .id_salt("browse")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if let Ok(rd) = std::fs::read_dir(&dir) {
-                            let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-                            entries.sort();
-                            for e in &entries {
-                                if e.is_dir() {
-                                    if ui
-                                        .selectable_label(false, format!("{}/", file_name(e)))
-                                        .clicked()
-                                    {
-                                        open_dir = Some(e.clone());
-                                    }
-                                } else if crate::decode::is_supported(e)
-                                    && ui
-                                        .selectable_label(false, file_name(e))
-                                        .clicked()
-                                {
-                                    add.push(e.clone());
-                                }
-                            }
+                .open(&mut { true })
+                .default_size(vec2(560.0, 420.0))
+                .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_width(540.0);
+                    let mut text = browse.dir.display().to_string();
+                    ui.horizontal(|ui| {
+                        ui.label("folder");
+                        let r = ui.add(TextEdit::singleline(&mut text).desired_width(400.0));
+                        if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            path_text_changed = true;
+                        }
+                        if ui.button("go").clicked() {
+                            path_text_changed = true;
+                        }
+                    });
+                    if path_text_changed {
+                        let p = expand_tilde(text.trim());
+                        if p.is_dir() {
+                            open_dir = Some(p);
                         } else {
-                            ui.label("cannot read this folder");
+                            open_dir = p.parent().map(|d| d.to_path_buf());
                         }
-                    });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button("Add all audio in this folder").clicked() {
-                        all_here = true;
                     }
-                    if ui.button("Add selection").clicked() {
-                        close = !add.is_empty();
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("Close").clicked() {
-                            close = true;
+                    let dir = browse.dir.clone();
+                    if ui.button("..  parent folder").clicked() {
+                        if let Some(p) = dir.parent() {
+                            open_dir = Some(p.to_path_buf());
                         }
+                    }
+                    ui.separator();
+                    ScrollArea::vertical()
+                        .id_salt("browse")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if let Ok(rd) = std::fs::read_dir(&dir) {
+                                let mut entries: Vec<PathBuf> =
+                                    rd.flatten().map(|e| e.path()).collect();
+                                entries.sort();
+                                for e in &entries {
+                                    if e.is_dir() {
+                                        if ui
+                                            .selectable_label(false, format!("{}/", file_name(e)))
+                                            .clicked()
+                                        {
+                                            open_dir = Some(e.clone());
+                                        }
+                                    } else if crate::decode::is_supported(e)
+                                        && ui.selectable_label(false, file_name(e)).clicked()
+                                    {
+                                        add.push(e.clone());
+                                    }
+                                }
+                            } else {
+                                ui.label("cannot read this folder");
+                            }
+                        });
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Add all audio in this folder").clicked() {
+                            all_here = true;
+                        }
+                        if ui.button("Add selection").clicked() {
+                            close = !add.is_empty();
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Close").clicked() {
+                                close = true;
+                            }
+                        });
                     });
                 });
-            });
             if let Some(d) = open_dir {
                 self.settings.last_dir = d.display().to_string();
                 if let Some(b) = &mut self.browse {
@@ -1497,6 +1715,7 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+Shift+O", "add the whole last folder"),
     ("Ctrl+R", "filters back to the factory preset"),
     ("Ctrl+Shift+S", "save the filters as a preset"),
+    ("Ctrl+P", "show / hide the playlist"),
     ("F1", "this list"),
 ];
 
@@ -1594,40 +1813,84 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.paint(ui);
+    }
+
+    fn save(&mut self, _storage: &mut dyn eframe::Storage) {
+        self.save_now();
+    }
+}
+
+impl App {
+    /// Everything the window contains.  This is deliberately separate from
+    /// `eframe::App::ui`: a test can lay the whole thing out at any size without a
+    /// display, which is how the minimum window size stays honest.
+    pub fn paint(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
 
         // `--shot` asks for the picture from inside the pass: the command has to
         // leave this frame in the viewport output of the very pass that painted.
         self.take_shot(&ctx);
 
+        // A panel sizes itself to whatever its content *wants*, and a row of
+        // buttons wants more than a narrow window has: it then grows past the right
+        // edge and is cut off there.  So every panel and scroll area below is told
+        // the width it is allowed to lay out in.
+        let win_w = ui.max_rect().width().max(200.0);
+
+        // A top or bottom panel is one `interact_size` tall and does not grow to
+        // fit its content, so the height has to be stated: below these widths the
+        // transport and the status line are split into two rows, and without the
+        // right height the second row is clipped away and simply vanishes.
+        let frame = egui::Frame::side_top_panel(ui.style());
+        let one_row = ui.style().spacing.interact_size.y + frame.total_margin().sum().y + 2.0;
+        let two_rows = 2.0 * one_row + ui.spacing().item_spacing.y;
+        let transport_tight = win_w < 720.0;
+        let status_tight = win_w < 760.0;
+
         egui::Panel::top("menubar").show(ui, |ui| self.menu_bar(ui));
-        egui::Panel::top("transport").show(ui, |ui| {
-            self.transport(ui);
-            ui.separator();
-        });
-        egui::Panel::bottom("status").show(ui, |ui| {
-            self.status_bar(ui);
-        });
-        egui::Panel::left("playlist")
-            .resizable(true)
-            .default_size(370.0)
-            .min_size(230.0)
-            .show(ui, |ui| self.playlist(ui));
+        egui::Panel::top("transport")
+            .default_size(if transport_tight { two_rows } else { one_row })
+            .show(ui, |ui| self.transport(ui, transport_tight));
+        egui::Panel::bottom("status")
+            .default_size(if status_tight { two_rows } else { one_row })
+            .show(ui, |ui| self.status_bar(ui, status_tight));
+        let mut left_edge = 0.0;
+        if self.settings.show_playlist {
+            // The playlist may never eat the window: its width is capped against
+            // whatever the viewport is right now, so shrinking the window shrinks
+            // the panel with it.
+            let wide = ui.available_width();
+            let cap = (wide * 0.42).clamp(140.0, 520.0);
+            let resp = egui::Panel::left("playlist")
+                .resizable(true)
+                .default_size((wide * 0.28).clamp(140.0, 370.0))
+                .min_size(140.0)
+                .max_size(cap)
+                .show(ui, |ui| self.playlist(ui));
+            left_edge = resp.response.rect.max.x;
+        }
+        let central_w = (win_w - left_edge).max(200.0);
         egui::CentralPanel::default().show(ui, |ui| {
+            ui.set_max_width(central_w);
             let sr = self.status.sample_rate.max(8000.0);
             let probe = self.player.probe();
             let selected = self.selected;
             let bands = self.bands;
             let mut change: Option<(usize, f64, f64)> = None;
             let mut pick: Option<usize> = None;
-            let height = (ui.available_height() * 0.52).clamp(180.0, 460.0);
-            let width = ui.available_width().max(200.0);
+            let height = (ui.available_height() * 0.5).clamp(90.0, 460.0);
+            let width = (central_w - 24.0).max(200.0);
             plot::show(
                 ui,
                 vec2(width, height),
                 sr,
                 &bands,
-                if probe.enabled { Some(probe.freq) } else { None },
+                if probe.enabled {
+                    Some(probe.freq)
+                } else {
+                    None
+                },
                 selected,
                 &mut self.drag,
                 &mut |i, f, g| change = Some((i, f, g)),
@@ -1649,16 +1912,14 @@ impl eframe::App for App {
                 .id_salt("filters")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    self.band_panels(ui);
+                    // Minus the scrollbar and the frame margins, or the frames of
+                    // the filter panels stick out over the right window edge.
+                    self.band_panels(ui, central_w - 36.0);
                     ui.separator();
                     self.probe_panel(ui);
                 });
         });
         self.dialogs(&ctx);
-    }
-
-    fn save(&mut self, _storage: &mut dyn eframe::Storage) {
-        self.save_now();
     }
 }
 
@@ -1694,15 +1955,16 @@ pub fn run(
     output: Output,
     no_sound: bool,
     shot: Option<PathBuf>,
+    size: Option<[f32; 2]>,
 ) -> ExitCode {
     let settings = load_settings();
-    let size = [
-        settings.window[0].clamp(900.0, 4000.0),
-        settings.window[1].clamp(600.0, 2200.0),
-    ];
+    let size = size.unwrap_or([
+        settings.window[0].clamp(MIN_WINDOW[0], 4000.0),
+        settings.window[1].clamp(MIN_WINDOW[1], 2200.0),
+    ]);
     let mut builder = egui::ViewportBuilder::default()
         .with_inner_size(size)
-        .with_min_inner_size([860.0, 580.0])
+        .with_min_inner_size(MIN_WINDOW)
         .with_title("Notched Music");
     if shot.is_some() {
         // A compositor stops painting windows that sit behind others, and then
@@ -1713,14 +1975,16 @@ pub fn run(
         viewport: builder,
         ..Default::default()
     };
-    let creator = Box::new(move |cc: &CreationContext| {
-        Ok(Box::new(App::new(cc, paths, preset, output, no_sound, shot)) as Box<dyn eframe::App>)
+    let creator = Box::new(move |_cc: &CreationContext| {
+        Ok(Box::new(App::new(paths, preset, output, no_sound, shot)) as Box<dyn eframe::App>)
     });
     match eframe::run_native("Notched Music", options, creator) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("notched-music: the window could not start: {e}");
-            eprintln!("(on a machine without audio try --no-sound, without a display it cannot run)");
+            eprintln!(
+                "(on a machine without audio try --no-sound, without a display it cannot run)"
+            );
             ExitCode::FAILURE
         }
     }

@@ -113,8 +113,7 @@ impl Writer {
         while left > 0 {
             if start + left > cap {
                 let take = cap - start;
-                buf[start * nch..cap * nch]
-                    .copy_from_slice(&data[src * nch..(src + take) * nch]);
+                buf[start * nch..cap * nch].copy_from_slice(&data[src * nch..(src + take) * nch]);
                 left -= take;
                 src += take;
                 start = 0;
@@ -182,8 +181,7 @@ impl Reader {
         while left > 0 {
             if start + left > cap {
                 let take = cap - start;
-                out[dst * nch..(dst + take) * nch]
-                    .copy_from_slice(&buf[start * nch..cap * nch]);
+                out[dst * nch..(dst + take) * nch].copy_from_slice(&buf[start * nch..cap * nch]);
                 left -= take;
                 dst += take;
                 start = 0;

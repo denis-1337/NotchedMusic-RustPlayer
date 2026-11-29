@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use notchedmusic::decode::{self, peek, Decoder};
+use notchedmusic::decode::{self, Decoder, peek};
 
 fn music_dir() -> Option<PathBuf> {
     if let Ok(one) = std::env::var("NM_TEST_FILE") {
@@ -23,11 +23,7 @@ fn music_dir() -> Option<PathBuf> {
             PathBuf::from(home).join("Musik")
         }
     };
-    if dir.is_dir() {
-        Some(dir)
-    } else {
-        None
-    }
+    if dir.is_dir() { Some(dir) } else { None }
 }
 
 /// The largest audio file below `dir`, so that a skip is unlikely to be about
@@ -65,11 +61,12 @@ macro_rules! file_or_skip {
 fn header_peek_reports_a_plausible_length() {
     let path = file_or_skip!();
     let (tags, duration) = peek(&path);
-    println!("{} -> {duration:.1} s, title {:?}", path.display(), tags.title);
-    assert!(
-        duration > 5.0,
-        "{path:?}: header claimed {duration:.1} s"
+    println!(
+        "{} -> {duration:.1} s, title {:?}",
+        path.display(),
+        tags.title
     );
+    assert!(duration > 5.0, "{path:?}: header claimed {duration:.1} s");
     assert!(duration < 3600.0, "{path:?}: {duration:.1} s is not a song");
 }
 
@@ -79,7 +76,11 @@ fn full_decode_is_as_long_as_the_header_said() {
     let (_, claimed) = peek(&path);
     let decoded = decode::decode(&path, 48_000).expect("decode");
     let seconds = decoded.samples.len() / 2 / 48_000;
-    println!("{}: {} s decoded, header said {claimed:.1} s", path.display(), seconds);
+    println!(
+        "{}: {} s decoded, header said {claimed:.1} s",
+        path.display(),
+        seconds
+    );
     assert!(seconds > 5, "only {seconds} s decoded");
     assert!(
         (seconds as f64 - claimed).abs() < 2.0,
@@ -116,7 +117,10 @@ fn chunk_by_chunk_reading_reaches_the_end() {
     let seconds = out.len() as f64 / 2.0 / dec.rate as f64;
     println!("{}: {seconds:.2} s at {}", path.display(), dec.rate);
     assert!(seconds > 5.0);
-    assert!(out.iter().all(|s| s.is_finite()), "NaN or inf in the output");
+    assert!(
+        out.iter().all(|s| s.is_finite()),
+        "NaN or inf in the output"
+    );
 }
 
 #[test]
@@ -143,10 +147,17 @@ fn expansion_drops_unsupported_and_keeps_audio() {
     std::fs::write(&fake, b"not really an mp3 either").unwrap();
     let files = decode::expand_paths(std::slice::from_ref(&dir));
     // The listing is by extension, the decoder is the one that complains.
-    assert!(files.iter().any(|p| p == &fake), "expansion lost {:?}", fake);
+    assert!(
+        files.iter().any(|p| p == &fake),
+        "expansion lost {:?}",
+        fake
+    );
     assert!(decode::is_supported(Path::new("a/b.FLAC")));
     assert!(!decode::is_supported(Path::new("a/b.txt")));
-    assert!(decode::decode(&fake, 44_100).is_err(), "junk decoded as audio");
+    assert!(
+        decode::decode(&fake, 44_100).is_err(),
+        "junk decoded as audio"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 

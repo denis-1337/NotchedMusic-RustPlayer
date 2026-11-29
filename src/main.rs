@@ -23,6 +23,7 @@ Options:
   -r, --rate HZ            Requested output sample rate (default 48000)
       --no-sound           Start without opening an audio device
       --shot FILE          Save one rendered frame as PNG and exit (for docs)
+      --size WxH           Start with this window size (minimum 520x400)
       --list-devices       Print the output devices and exit
       --list-presets       Print the known presets and exit
       --selftest           Check the DSP against analytic references and exit
@@ -45,6 +46,7 @@ struct Options {
     rate: u32,
     no_sound: bool,
     shot: Option<PathBuf>,
+    size: Option<[f32; 2]>,
     list_devices: bool,
     list_presets: bool,
     selftest: bool,
@@ -61,6 +63,7 @@ fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Options, String> 
         rate: 48000,
         no_sound: false,
         shot: None,
+        size: None,
         list_devices: false,
         list_presets: false,
         selftest: false,
@@ -76,6 +79,24 @@ fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Options, String> 
             "--shot" => {
                 o.shot = Some(PathBuf::from(it.next().ok_or("--shot needs a file name")?));
             }
+            "--size" => {
+                let v = it.next().ok_or("--size needs WIDTHxHEIGHT, e.g. 800x600")?;
+                let (w, h) = v
+                    .split_once(['x', 'X', '\u{d7}'])
+                    .ok_or("--size needs WIDTHxHEIGHT, e.g. 800x600")?;
+                let w: f32 = w
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("bad width in --size: {v}"))?;
+                let h: f32 = h
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("bad height in --size: {v}"))?;
+                if !(320.0..=7680.0).contains(&w) || !(240.0..=4320.0).contains(&h) {
+                    return Err(format!("--size out of range: {v}"));
+                }
+                o.size = Some([w, h]);
+            }
             "--list-devices" => o.list_devices = true,
             "--list-presets" => o.list_presets = true,
             "--selftest" => o.selftest = true,
@@ -89,7 +110,9 @@ fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Options, String> 
             }
             "-r" | "--rate" => {
                 let v = it.next().ok_or("--rate needs a number")?;
-                o.rate = v.parse().map_err(|_| format!("--rate: not a number: {v}"))?;
+                o.rate = v
+                    .parse()
+                    .map_err(|_| format!("--rate: not a number: {v}"))?;
                 if !(8000..=192000).contains(&o.rate) {
                     return Err(format!("--rate out of range: {}", o.rate));
                 }
@@ -197,7 +220,14 @@ fn main() -> ExitCode {
         output.silent = true;
     }
     // The window takes over from here.
-    notchedmusic::gui::run(opts.paths, opts.preset, output, opts.no_sound, opts.shot)
+    notchedmusic::gui::run(
+        opts.paths,
+        opts.preset,
+        output,
+        opts.no_sound,
+        opts.shot,
+        opts.size,
+    )
 }
 
 /// Analytic checks of the whole DSP path, usable in CI and on a machine without
@@ -211,7 +241,10 @@ fn selftest() -> Result<(), String> {
     }
     // 2. ... and practically flat one octave away (a Q of 8 still leaves 0.03 dB
     // of ripple there because of the bilinear warp, so the limit is 0.05 dB).
-    let off = n.response_db(500.0, 48000.0).abs().max(n.response_db(2000.0, 48000.0).abs());
+    let off = n
+        .response_db(500.0, 48000.0)
+        .abs()
+        .max(n.response_db(2000.0, 48000.0).abs());
     if off > 0.05 {
         return Err(format!("notch not flat away from f0: {off:.3} dB"));
     }
@@ -315,7 +348,9 @@ fn selftest() -> Result<(), String> {
         return Err("the crossfade test cannot see the level change".into());
     }
     if hard < 0.9 {
-        return Err(format!("a hard switch only moved {hard:.2} — test is blind"));
+        return Err(format!(
+            "a hard switch only moved {hard:.2} — test is blind"
+        ));
     }
     if short > 0.8 {
         return Err(format!(
@@ -362,7 +397,9 @@ fn selftest() -> Result<(), String> {
     }
     let amp = tone_amplitude(&out[out.len() / 2..], f_out, f);
     if (amp - 1.0).abs() > 0.005 {
-        return Err(format!("44.1k->48k changed a 3 kHz tone to {amp:.4} amplitude"));
+        return Err(format!(
+            "44.1k->48k changed a 3 kHz tone to {amp:.4} amplitude"
+        ));
     }
     let hi: Vec<f32> = (0..n_frames)
         .map(|i| (i as f64 * 26_000.0 * tau / f_in).sin() as f32)
@@ -384,7 +421,9 @@ fn selftest() -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let amp2 = tone_amplitude(&down2[down2.len() / 2..], f_in, f);
     if (amp2 - 1.0).abs() > 0.005 {
-        return Err(format!("48k->44.1k changed a 3 kHz tone to {amp2:.4} amplitude"));
+        return Err(format!(
+            "48k->44.1k changed a 3 kHz tone to {amp2:.4} amplitude"
+        ));
     }
     // 9. The engine must refuse nonsense instead of going unstable.
     let mut eng = dsp::EqEngine::new(48000.0, 2);
@@ -452,14 +491,8 @@ fn report() {
         band.order = order;
         band.enabled = true;
         let d = band.response_db(2000.0, FS);
-        let width = biquad::crossings_db(
-            &band.coefs(FS).unwrap(),
-            FS,
-            -3.0,
-            2000.0,
-            20.0,
-            FS * 0.45,
-        );
+        let width =
+            biquad::crossings_db(&band.coefs(FS).unwrap(), FS, -3.0, 2000.0, 20.0, FS * 0.45);
         let w = match width {
             Some((lo, hi)) => format!("{:.0} … {:.0} Hz", lo, hi),
             None => "n/a".to_string(),
@@ -478,7 +511,8 @@ fn report() {
         band.order = 1;
         band.enabled = true;
         let d = band.response_db(4000.0, FS);
-        let width = biquad::crossings_db(&band.coefs(FS).unwrap(), FS, -3.0, 4000.0, 20.0, FS * 0.45);
+        let width =
+            biquad::crossings_db(&band.coefs(FS).unwrap(), FS, -3.0, 4000.0, 20.0, FS * 0.45);
         let w = match width {
             Some((lo, hi)) => format!("{:.0} … {:.0} Hz", lo, hi),
             None => "n/a".to_string(),

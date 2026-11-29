@@ -17,7 +17,13 @@ fn factory_preset_is_live_after_construction() {
     let mut p = silent_player();
     p.apply_preset(&Preset::factory()).expect("apply factory");
     let bands = p.bands();
-    println!("bands: {:?}", bands.iter().map(|b| (b.enabled, b.freq, b.q)).collect::<Vec<_>>());
+    println!(
+        "bands: {:?}",
+        bands
+            .iter()
+            .map(|b| (b.enabled, b.freq, b.q))
+            .collect::<Vec<_>>()
+    );
     println!("response at 4 kHz: {:.1} dB", p.response_db(4000.0));
     assert!(bands[0].enabled, "filter 1 must be on out of the box");
     assert!(
@@ -25,7 +31,10 @@ fn factory_preset_is_live_after_construction() {
         "notch is not in the audio path: {:.1} dB at 4 kHz",
         p.response_db(4000.0)
     );
-    assert!(p.response_db(1000.0).abs() < 0.5, "1 kHz should be untouched");
+    assert!(
+        p.response_db(1000.0).abs() < 0.5,
+        "1 kHz should be untouched"
+    );
 }
 
 #[test]

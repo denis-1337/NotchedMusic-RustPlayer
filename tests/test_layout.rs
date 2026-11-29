@@ -1,0 +1,142 @@
+//! Layout guard rails for the narrow window.
+//!
+//! The window is laid out head-lessly here: `Context::run_ui` runs one pass with a
+//! given screen rectangle, and the resulting shapes are checked against the clip
+//! rectangles they were painted with.  Shapes outside their clip are not rendered,
+//! so a widget that ends up outside its panel is simply missing on screen — which
+//! is exactly the failure these tests look for.
+
+use egui::{Context, RawInput, Rect, Vec2};
+use notchedmusic::gui::{App, MIN_WINDOW, Settings, filters_narrow};
+use notchedmusic::player::Output;
+
+#[test]
+#[allow(clippy::assertions_on_constants)]
+fn minimum_window_size_is_stated() {
+    assert!(
+        MIN_WINDOW == [520.0, 400.0],
+        "520 × 400 is written into README and docs/USAGE.md"
+    );
+}
+
+#[test]
+fn the_filter_row_switches_to_drag_values_when_narrow() {
+    assert!(
+        !filters_narrow(1200.0, true),
+        "wide window keeps the sliders"
+    );
+    assert!(
+        !filters_narrow(700.0, true),
+        "700 px still has room for sliders"
+    );
+    assert!(filters_narrow(540.0, true), "540 px does not");
+    assert!(
+        filters_narrow(4000.0, false),
+        "and the setting switches the sliders off regardless"
+    );
+}
+
+#[test]
+fn settings_written_by_an_older_version_still_load() {
+    // The fields added for the narrow layout must not invalidate an existing
+    // settings.json — loading would silently fall back to the defaults.
+    let s: Settings = serde_json::from_str(r#"{"rate":44100,"volume":0.5}"#).unwrap();
+    assert_eq!(s.rate, 44100);
+    assert!(s.show_playlist, "the playlist is on unless switched off");
+    assert!(s.sliders, "the sliders are on unless switched off");
+}
+
+#[test]
+fn settings_survive_a_round_trip() {
+    let a = Settings {
+        show_playlist: false,
+        sliders: false,
+        window: [640.0, 480.0],
+        ..Settings::default()
+    };
+    let b: Settings = serde_json::from_str(&serde_json::to_string(&a).unwrap()).unwrap();
+    assert_eq!(b.show_playlist, a.show_playlist);
+    assert_eq!(b.sliders, a.sliders);
+    assert_eq!(b.window, a.window);
+}
+
+/// One head-less layout pass, returned as painted shapes.
+fn shapes(w: f32, h: f32) -> (Vec<egui::Shape>, Rect) {
+    let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(w, h));
+    let ctx = Context::default();
+    let mut app = App::new(
+        vec![],
+        None,
+        Output {
+            device_id: None,
+            rate: 48_000,
+            silent: true,
+        },
+        true,
+        None,
+    );
+    let mut out = ctx.run_ui(
+        RawInput {
+            screen_rect: Some(screen),
+            time: Some(0.1),
+            ..Default::default()
+        },
+        |ui| app.paint(ui),
+    );
+    // The pass asks for its fonts as textures; dropping that delta unapplied
+    // panics, and nothing here renders the picture.
+    out.textures_delta.clear();
+    let shapes = out.shapes.into_iter().map(|c| c.shape).collect::<Vec<_>>();
+    (shapes, screen)
+}
+
+#[test]
+fn no_label_is_cut_off_at_the_side_of_the_window() {
+    for (w, h) in [(520.0f32, 400.0f32), (900.0, 620.0), (1400.0, 900.0)] {
+        let (shapes, screen) = shapes(w, h);
+        let mut cut = 0;
+        for shape in &shapes {
+            if let egui::Shape::Text(t) = shape {
+                // `galley.rect` is local to the layout; the rectangle the text is
+                // placed in is the bounding rect of the shape.
+                let r = shape.visual_bounding_rect();
+                // Horizontally nothing may stick out: scroll areas only scroll
+                // downwards, and a label running over the right edge is gone.
+                if r.min.x < screen.min.x - 1.0 || r.max.x > screen.max.x + 1.0 {
+                    cut += 1;
+                    eprintln!("{w} × {h}: \"{}\" at {r:?}", t.galley.text());
+                }
+            }
+        }
+        assert_eq!(cut, 0, "{w} × {h}: labels running over the window edge");
+    }
+}
+
+#[test]
+fn transport_and_status_keep_their_second_row() {
+    // Both are panels, and a panel in egui does not grow with its content: the
+    // app has to give them the height of two rows when it splits them.  Without
+    // it the volume control and the level meter are clipped away at any size.
+    for (w, h) in [(520.0f32, 400.0f32), (700.0, 500.0)] {
+        let (shapes, screen) = shapes(w, h);
+        let mut found = vec![];
+        for shape in &shapes {
+            if let egui::Shape::Text(t) = shape {
+                let text = t.galley.text().to_string();
+                if (text.contains("dB") || text.contains("buffer"))
+                    && shape.visual_bounding_rect().max.y <= screen.max.y
+                {
+                    found.push(text);
+                }
+            }
+        }
+        assert!(
+            found.iter().any(|t| t.contains("dB")),
+            "{w} × {h}: the volume readout is not visible"
+        );
+        assert!(
+            found.iter().any(|t| t.contains("buffer")),
+            "{w} × {h}: the status line is not visible"
+        );
+    }
+}

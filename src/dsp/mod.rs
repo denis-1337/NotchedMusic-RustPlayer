@@ -16,8 +16,8 @@ pub mod resample;
 use serde::{Deserialize, Serialize};
 
 pub use biquad::{Coefs, FilterError, FilterKind};
-pub use chain::{Chain, MAX_CHANNELS, MAX_SECTIONS, Meter, FADE_SEC};
-pub use resample::{Resampler, ResampleError};
+pub use chain::{Chain, FADE_SEC, MAX_CHANNELS, MAX_SECTIONS, Meter};
+pub use resample::{ResampleError, Resampler};
 
 /// Number of filter bands, always in series.
 pub const N_BANDS: usize = 3;
@@ -167,7 +167,11 @@ pub struct EqEngine {
 
 impl EqEngine {
     pub fn new(sample_rate: f64, channels: usize) -> Self {
-        let sr = if sample_rate > 0.0 { sample_rate } else { 44100.0 };
+        let sr = if sample_rate > 0.0 {
+            sample_rate
+        } else {
+            44100.0
+        };
         let mut eng = EqEngine {
             bands: [Band::default(), Band::off(), Band::off()],
             chain: Chain::new(channels),
@@ -218,7 +222,10 @@ impl EqEngine {
     }
 
     pub fn band(&self, index: usize) -> Result<Band, EqError> {
-        self.bands.get(index).copied().ok_or(EqError::BadIndex(index))
+        self.bands
+            .get(index)
+            .copied()
+            .ok_or(EqError::BadIndex(index))
     }
 
     pub fn bands(&self) -> [Band; N_BANDS] {
@@ -253,11 +260,7 @@ impl EqEngine {
     }
 
     /// Nudge one band through a closure (used by dragging and the keyboard).
-    pub fn update<F: FnOnce(&mut Band)>(
-        &mut self,
-        index: usize,
-        f: F,
-    ) -> Result<(), EqError> {
+    pub fn update<F: FnOnce(&mut Band)>(&mut self, index: usize, f: F) -> Result<(), EqError> {
         let mut b = self.band(index)?;
         f(&mut b);
         self.set_band(index, &b)

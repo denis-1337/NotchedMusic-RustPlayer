@@ -347,11 +347,12 @@ pub fn decode(path: &Path, want_rate: u32) -> Result<Decoded, DecodeError> {
     } else {
         // Resample in chunks: the decimator keeps its own history, so chunking
         // does not change the result.
-        let mut r = resample::Resampler::new(rate as f64, want_rate as f64, 2)
-            .map_err(|e| DecodeError::Format {
+        let mut r = resample::Resampler::new(rate as f64, want_rate as f64, 2).map_err(|e| {
+            DecodeError::Format {
                 path: describe(path),
                 why: e.to_string(),
-            })?;
+            }
+        })?;
         while !dec.finished {
             stereo.clear();
             let frames = dec.next_chunk(&mut stereo, 8192);
@@ -389,11 +390,12 @@ pub fn resample_stereo(
     if rate_in == rate_out || rate_in == 0 {
         return Ok((samples.to_vec(), frames));
     }
-    let mut r = resample::Resampler::new(rate_in as f64, rate_out as f64, 2)
-        .map_err(|e| DecodeError::Format {
+    let mut r = resample::Resampler::new(rate_in as f64, rate_out as f64, 2).map_err(|e| {
+        DecodeError::Format {
             path: String::new(),
             why: e.to_string(),
-        })?;
+        }
+    })?;
     let mut out = Vec::with_capacity(samples.len());
     r.push(samples, frames, &mut out);
     r.flush(&mut out);

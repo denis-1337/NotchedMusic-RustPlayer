@@ -29,6 +29,8 @@ Written in Rust. One binary, no Python, no ffmpeg, no Qt, no web runtime.
   it straight into a filter.
 * **Playlists**: drop files or whole folders, queue up an album, shuffle, repeat, seek.
   Decodes MP3, AAC/M4A, Ogg, FLAC, WAV and more — no external program needed.
+* Goes down to 520 × 400: the filter row gives up its sliders, transport and status line split into
+  two rows, and `Ctrl+P` hides the playlist altogether
 * Remembers everything: the last filters, volume, window size and the chosen output device come back
   on the next start.
 * **Portable**: one 9 MB binary that only needs the system ALSA library.
@@ -158,6 +160,7 @@ Keyboard:
 | `Ctrl+R` | filters back to the factory preset |
 | `Ctrl+Shift+S` | save the current filters as a preset |
 | `Ctrl+Q` | quit |
+| `Ctrl+P` | show or hide the playlist |
 | `F1` | this list |
 
 ## Command line
@@ -168,6 +171,7 @@ notched-music [options] [files or folders …]
   -p, --preset NAME      start with this preset
   -d, --device ID        output device, see --list-devices ("default" = system default)
   -r, --rate HZ          output sample rate (8000…192000, default 48000)
+      --size WxH         window size to start with, e.g. 800x600 (smallest 520x400)
       --no-sound         decode and filter without opening a sound device
       --list-devices     print the output devices this machine offers
       --list-presets     print the available presets
@@ -186,7 +190,7 @@ own music is, `XDG_CONFIG_HOME` moves the configuration folder.
 | File | Purpose |
 |---|---|
 | `~/.config/notchedmusic/last-settings.json` | filters, volume, knee, probe — written automatically |
-| `~/.config/notchedmusic/settings.json` | output device and rate, window size, last folder, preset name |
+| `~/.config/notchedmusic/settings.json` | output device and rate, window size, playlist and slider visibility, last folder, preset name |
 | `~/.config/notchedmusic/presets/*.json` | your own presets |
 | wherever you save them | playlist files: one path per line, starting with `# notchedmusic playlist v1` |
 

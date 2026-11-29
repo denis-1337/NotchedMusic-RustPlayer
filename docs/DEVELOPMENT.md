@@ -10,7 +10,7 @@ About 7500 lines of Rust (`src/` 6100, `tests/` 690) plus the shell packaging.  
 | File | Lines | Contents |
 |---|---|---|
 | `src/lib.rs` | 31 | module list, `VERSION`, `PROJECT_URL` |
-| `src/main.rs` | 528 | argument parsing, `--selftest`, `--report`, starts the GUI |
+| `src/main.rs` | 562 | argument parsing, `--selftest`, `--report`, starts the GUI |
 | `src/dsp/biquad.rs` | 329 | RBJ designs, coefficient maths, response, −3 dB crossings |
 | `src/dsp/chain.rs` | 304 | 12 biquads in series, cross-faded coefficient swaps, metering |
 | `src/dsp/pump.rs` | 266 | volume ramp, probe tone, soft clip, meter peak |
@@ -21,8 +21,8 @@ About 7500 lines of Rust (`src/` 6100, `tests/` 690) plus the shell packaging.  
 | `src/decode/mod.rs` | 489 | symphonia wrapper: `Decoder`, `peek`, `decode`, `expand_paths` |
 | `src/player.rs` | 1203 | playlist, feeder thread, transport, presets-in-memory, status |
 | `src/presets.rs` | 346 | preset JSON, user/built-in directories, "Last Settings" |
-| `src/plot.rs` | 322 | the response curve widget (its own module, it is the biggest widget) |
-| `src/gui.rs` | 1727 | egui window: menus, transport, playlist, filter panels, probe, dialogs, settings |
+| `src/plot.rs` | 342 | the response curve widget (its own module, it is the biggest widget) |
+| `src/gui.rs` | 1991 | egui window: menus, transport, playlist, filter panels, probe, dialogs, settings |
 
 ## Signal path
 
@@ -113,6 +113,16 @@ Things that are not obvious:
 * `egui::epaint::PathStroke` for stroked polylines; `Painter::text` takes `impl ToString`.
 * No `Window::modal`; plain `Window` + a `bool` is enough here.
 * Standard font has no `←→↑↓●` glyphs — the UI uses ASCII arrows and `*`.  `≈ ± ·` do exist.
+* A top or bottom `Panel` **does not grow with its content**: `Panel::outer_size` falls back to a
+  single `interact_size` plus the frame margin and clips the rest away without a word, so a two-row
+  transport or status line needs `Panel::default_size(…)`.  `paint()` derives that height from
+  `Frame::side_top_panel(style)` + `spacing.interact_size.y` and hands the same `tight` flag into
+  `transport(ui, tight)` / `status_bar(ui, tight)` so content and height cannot drift apart.
+* `Ui::columns(n, …)` divides its own `available_width()` — a width handed in by the caller is
+  ignored.  Scrollbar and frame margins have to come off the value passed down (`central_w - 36.0`
+  for the filter row), else the group frames stick over the window edge.
+* `Settings` carries `#[serde(default)]` on purpose: an older `settings.json` lacks the newer keys
+  and must still load, otherwise device, window size and last folder are silently lost.
 * `--shot` (screenshot mode) uses `ctx.request_screenshot(…)`.  A window the compositor considers
   invisible gets no frames at all, so the mode also sends `ViewportCommand::RequestPaintWhileHidden`,
   `request_repaint()` and `with_always_on_top()`, and takes the shot after **3** frames rather than

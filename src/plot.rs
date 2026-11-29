@@ -93,7 +93,11 @@ pub fn show(
 ) -> Response {
     let (response, painter) = ui.allocate_painter(size, Sense::click_and_drag());
     let rect = response.rect;
-    let (w, h) = (rect.width(), rect.height());
+    // Everything is painted inside `rect` and clipped to it, so the curve and the
+    // handles get an inset: a handle sitting exactly on the right edge would else
+    // be drawn as a half circle.
+    let inset = 9.0;
+    let (w, h) = ((rect.width() - 2.0 * inset).max(10.0), rect.height());
     let fhi = f_max_for(sample_rate);
 
     // Background.
@@ -112,8 +116,10 @@ pub fn show(
             Stroke::new(1.0, grid_soft)
         };
         painter.hline(Rangef::new(rect.left(), rect.right()), y, stroke);
+        // The -96 line is the bottom edge itself, so its number goes above it —
+        // below there is nothing but the window border.
         painter.text(
-            pos2(rect.left() + 3.0, y),
+            pos2(rect.left() + 3.0, (y + 1.0).min(rect.bottom() - 12.0)),
             Align2::LEFT_TOP,
             format!("{db}"),
             font.clone(),
@@ -121,8 +127,13 @@ pub fn show(
         );
     }
     for f in major_freqs(fhi) {
-        let x = (rect.left() + x_of(f, w, sample_rate)).clamp(rect.left() + 14.0, rect.right() - 18.0);
-        painter.vline(x, Rangef::new(rect.top(), rect.bottom()), Stroke::new(1.0, grid_soft));
+        let x =
+            (rect.left() + x_of(f, w, sample_rate)).clamp(rect.left() + 14.0, rect.right() - 18.0);
+        painter.vline(
+            x,
+            Rangef::new(rect.top(), rect.bottom()),
+            Stroke::new(1.0, grid_soft),
+        );
         let label = if f >= 1000.0 {
             format!("{} k", (f / 1000.0) as i32)
         } else {
@@ -183,7 +194,10 @@ pub fn show(
         }
         combined.push(pos2(rect.left() + x, rect.top() + y_of(db, h)));
     }
-    painter.line(combined, egui::epaint::PathStroke::new(2.4, Color32::from_gray(235)));
+    painter.line(
+        combined,
+        egui::epaint::PathStroke::new(2.4, Color32::from_gray(235)),
+    );
 
     // Probe tone marker.
     if let Some(pf) = probe_freq {
@@ -259,7 +273,9 @@ pub fn show(
                     db += band.response_db(f, sample_rate);
                 }
             }
-            response.clone().on_hover_text(format!("{}   {:+.2} dB", fmt_freq(f), db));
+            response
+                .clone()
+                .on_hover_text(format!("{}   {:+.2} dB", fmt_freq(f), db));
         }
     }
     response
@@ -317,6 +333,10 @@ pub fn level_bar(ui: &mut Ui, width: f32, height: f32, peak: f64, rms: f64) {
         Color32::from_rgb(220, 190, 80),
     );
     for db in [-48.0, -36.0, -24.0, -12.0, 0.0] {
-        painter.vline(to_x(db), Rangef::new(r.top(), r.bottom()), Stroke::new(1.0, Color32::from_gray(70)));
+        painter.vline(
+            to_x(db),
+            Rangef::new(r.top(), r.bottom()),
+            Stroke::new(1.0, Color32::from_gray(70)),
+        );
     }
 }

@@ -4,8 +4,8 @@
 
 use notchedmusic::audio::device::{AudioCore, Sink, list_devices};
 use notchedmusic::dsp::Band;
-use notchedmusic::dsp::pump::Pump;
 use notchedmusic::dsp::EqEngine;
+use notchedmusic::dsp::pump::Pump;
 use std::sync::atomic::Ordering;
 
 /// Same shape as the real audio core: three filters, then volume and probe.
@@ -46,7 +46,8 @@ fn the_real_output_survives_a_few_seconds_of_audio() {
         while writer.free() > block * 4 {
             for i in 0..block {
                 let t = (phase + i as u64) as f64;
-                let s = 0.05 * (t * (std::f64::consts::TAU * 1000.0 / sink.sample_rate)).sin() as f32;
+                let s =
+                    0.05 * (t * (std::f64::consts::TAU * 1000.0 / sink.sample_rate)).sin() as f32;
                 buffer[2 * i] = s;
                 buffer[2 * i + 1] = s;
             }
@@ -71,6 +72,9 @@ fn the_real_output_survives_a_few_seconds_of_audio() {
         sink.device_name,
         sink.sample_rate
     );
-    assert_eq!(underruns, 0, "the output starved ({missing} missing frames)");
+    assert_eq!(
+        underruns, 0,
+        "the output starved ({missing} missing frames)"
+    );
     drop(sink);
 }

@@ -22,6 +22,12 @@
 Everything fits in one window; the filter row scrolls if the window is short, and the playlist panel
 can be widened by dragging its border.
 
+The `View` menu offers `Playlist` (`Ctrl+P`) and `Sliders in the filters`.  The window is designed
+down to **520 × 400**: under 720 px the transport becomes two rows and the volume a number you can
+type, under 760 px the status line does the same, and when a filter panel gets narrower than about
+185 px its sliders turn into drag values.  `--size 800x600` starts the program at a chosen size, and
+CI renders 900 × 620 and 520 × 400 so the small layout stays checked.
+
 ## Playing
 
 * **Add files**: `File ▸ Add files…` (`Ctrl+O`) opens a small built-in browser.  Type a path, press
@@ -120,7 +126,8 @@ SSH or for testing filters visually.
 `Space` play/pause · `Esc` stop · `←`/`→` ±5 s · `Ctrl+←`/`Ctrl+→` previous/next · `Home` to the
 start · `1` `2` `3` select filter · `Up`/`Down` volume ±5 dB (`Alt` ±1 dB) · `M` mute · `B` bypass ·
 `R` repeat off/all/one · `S` shuffle · `Ctrl+O` add files · `Ctrl+Shift+O` add last folder ·
-`Ctrl+R` factory filters · `Ctrl+Shift+S` save preset · `Ctrl+Q` quit · `F1` this list in the program.
+`Ctrl+R` factory filters · `Ctrl+Shift+S` save preset · `Ctrl+P` playlist on/off · `Ctrl+Q` quit ·
+`F1` this list in the program.
 
 ## Troubleshooting
 
@@ -130,7 +137,7 @@ start · `1` `2` `3` select filter · `Up`/`Down` volume ±5 dB (`Alt` ±1 dB) �
 | Sound stutters | Something else owns the device at a high priority, or the machine is loaded.  Try 48000 Hz in the `Audio` menu; the status bar shows the buffer — if it regularly drops to 0 ms you have dropouts, which the counter next to it also counts. |
 | A track will not play | `--list-presets`/the error message in the status bar tells you what the decoder said.  Unusual containers (some `.m4a` with DRMs) cannot be read; everything you bought as plain MP3/AAC/FLAC works. |
 | Playlist shows file names instead of titles | The background tag reader has not got there yet, or the file has no tags. |
-| Window looks wrong on a tiny screen | Drag it bigger; the filter row scrolls.  Window size is remembered. |
+| Window looks cramped | `Ctrl+P` hides the playlist, `View → Sliders in the filters` removes the sliders, and the filter row scrolls.  The layout is checked down to 520 × 400; the window size is remembered. |
 | Everything sounds muffled | You probably have a wide bell with negative gain or several notches stacked.  Press `B` to compare with and without filters. |
 
 ## What this player deliberately does not do

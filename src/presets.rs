@@ -23,8 +23,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::dsp::{Band, FilterKind, N_BANDS};
 use crate::dsp::pump::ProbeSettings;
+use crate::dsp::{Band, FilterKind, N_BANDS};
 
 /// Layout version of the JSON files.
 pub const SCHEMA: u32 = 1;
@@ -231,7 +231,14 @@ pub fn file_name_for(name: &str) -> String {
         }
     }
     let trimmed = out.trim_matches('_').to_string();
-    format!("{}.json", if trimmed.is_empty() { "preset" } else { &trimmed })
+    format!(
+        "{}.json",
+        if trimmed.is_empty() {
+            "preset"
+        } else {
+            &trimmed
+        }
+    )
 }
 
 /// Read every preset from all directories; the user directory wins over the

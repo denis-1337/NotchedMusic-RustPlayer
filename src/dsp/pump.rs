@@ -105,7 +105,11 @@ pub struct Pump {
 
 impl Pump {
     pub fn new(sample_rate: f64) -> Self {
-        let sr = if sample_rate > 0.0 { sample_rate } else { 44100.0 };
+        let sr = if sample_rate > 0.0 {
+            sample_rate
+        } else {
+            44100.0
+        };
         Pump {
             sr,
             nch: 2,
