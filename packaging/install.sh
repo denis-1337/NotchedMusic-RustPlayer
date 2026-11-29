@@ -15,6 +15,7 @@ bin="$here/notched-music"
 desktop="$here/notchedmusic.desktop"
 svg="$here/notchedmusic.svg"
 link="$HOME/.local/bin/notched-music"
+link2="$HOME/.local/bin/notchedmusic"
 menu="$HOME/.local/share/applications/notchedmusic.desktop"
 icon="$HOME/.local/share/icons/hicolor/scalable/apps/notchedmusic.svg"
 
@@ -29,7 +30,7 @@ for arg in "$@"; do
 done
 
 if [ $uninstall == 1 ]; then
-    for f in "$link" "$menu" "$icon"; do
+    for f in "$link" "$link2" "$menu" "$icon"; do
         if [ -L "$f" ] || [ -f "$f" ]; then
             [ $check == 1 ] || rm -f "$f"
             echo "removed $f"
@@ -47,7 +48,7 @@ fi
 }
 
 echo "program : $("$bin" --version)"
-echo "binary  : $bin -> $link"
+echo "binary  : $bin -> $link (also as $(basename "$link2"))"
 echo "menu    : $menu"
 echo "icon    : $icon"
 if [ $check == 1 ]; then
@@ -58,6 +59,7 @@ fi
 mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications" \
          "$HOME/.local/share/icons/hicolor/scalable/apps"
 ln -sf "$bin" "$link"
+ln -sf "$bin" "$link2"
 ln -sf "$svg" "$icon"
 # The menu entry must start the binary by absolute path: a relative Exec only
 # works for whoever happens to have this folder in PATH.
