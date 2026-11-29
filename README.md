@@ -1,11 +1,13 @@
-# NotchedMusic-LinuxPlayer
+# Notched Music (Rust)
+
+**NotchedMusic-RustPlayer** — a Linux music player with three live band-stop/band-pass filters.
 
 A small, self-contained music player for Linux that cuts narrow notches into music while it plays.
 It is made for **tinnitus retraining / notched audio**: you find the frequency that bothers your ears,
 tell the player once, and every song from then on plays without that sliver of sound — live, in real
 time, without re-encoding your files.
 
-[![CI](https://github.com/denis-1337/NotchedMusic-LinuxPlayer/actions/workflows/ci.yml/badge.svg)](https://github.com/denis-1337/NotchedMusic-RustPlayer/actions/workflows/ci.yml)
+[![CI](https://github.com/denis-1337/NotchedMusic-RustPlayer/actions/workflows/ci.yml/badge.svg)](https://github.com/denis-1337/NotchedMusic-RustPlayer/actions/workflows/ci.yml)
 
 ![The window: playlist, response curve with a deep notch at 4 kHz, three filter panels](docs/oberflaeche.png)
 
