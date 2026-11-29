@@ -1,0 +1,210 @@
+# Developing Notched Music
+
+[← back to the README](../README.md) · [operating manual](USAGE.md)
+
+About 7500 lines of Rust (`src/` 6100, `tests/` 690) plus the shell packaging.  No `unsafe` outside
+`src/audio/ring.rs` (one block) and the `set_var` in a test.
+
+## Layout
+
+| File | Lines | Contents |
+|---|---|---|
+| `src/lib.rs` | 31 | module list, `VERSION`, `PROJECT_URL` |
+| `src/main.rs` | 528 | argument parsing, `--selftest`, `--report`, starts the GUI |
+| `src/dsp/biquad.rs` | 329 | RBJ designs, coefficient maths, response, −3 dB crossings |
+| `src/dsp/chain.rs` | 304 | 12 biquads in series, cross-faded coefficient swaps, metering |
+| `src/dsp/pump.rs` | 266 | volume ramp, probe tone, soft clip, meter peak |
+| `src/dsp/resample.rs` | 248 | polyphase resampler (windowed-sinc, Kaiser) |
+| `src/dsp/mod.rs` | 340 | `Band`, `EqEngine` (3 bands × 4 sections), validation |
+| `src/audio/ring.rs` | 200 | lock-free SPSC float ring (the only `unsafe`) |
+| `src/audio/device.rs` | 501 | cpal setup, device list, the audio callback (`AudioCore::render`) |
+| `src/decode/mod.rs` | 489 | symphonia wrapper: `Decoder`, `peek`, `decode`, `expand_paths` |
+| `src/player.rs` | 1203 | playlist, feeder thread, transport, presets-in-memory, status |
+| `src/presets.rs` | 346 | preset JSON, user/built-in directories, "Last Settings" |
+| `src/plot.rs` | 322 | the response curve widget (its own module, it is the biggest widget) |
+| `src/gui.rs` | 1727 | egui window: menus, transport, playlist, filter panels, probe, dialogs, settings |
+
+## Signal path
+
+```
+file ──decode/mod.rs──▶ f32 stereo @ file rate
+                          │  dsp/resample.rs (only if the rates differ)
+                          ▼
+                    audio/ring.rs  ────────────────┐  (SPSC, 1 s deep)
+      feeder thread "nm-feeder"                    │
+                                                   ▼
+audio callback (real time, "nm-drain" only when silent)
+      dsp/pump.rs   gain ramp + probe tone + soft clip
+      dsp/chain.rs  12 biquads (3 filters × up to 4 orders)
+                                                   ▼
+                    cpal output device
+```
+
+Three kinds of threads:
+
+* **UI thread** (egui).  Reads a snapshot through `Player::status()` and `Player::tracks()`, sends
+  commands.  Never touches the audio buffers.
+* **Feeder thread** `nm-feeder` (`src/player.rs:673`).  Decodes, resamples and pushes into the ring;
+  picks the next track according to repeat/shuffle; reports `PlayerEvent`s.  All blocking work
+  (decoding, seeking, file IO) lives here.
+* **Audio callback** (`AudioCore::render` in `src/audio/device.rs`).  Drains the ring, runs pump and
+  chain, updates meter/underrun counters.  It holds one `Mutex<AudioCore>` for the whole callback,
+  which is fine because the UI only ever holds it for a few instructions.  No allocation, no logging,
+  no syscalls in the callback.
+
+In `--no-sound` mode there is no cpal stream at all; a thread `nm-drain` (`src/player.rs:682`) pulls
+the ring with the same code path at wall-clock speed, so the silent mode exercises the real engine.
+`AudioCore::render` does not burst when it is paused or the ring is empty — it resets its clock
+instead, which is what keeps the timeline honest in silent mode.
+
+## Notes on the maths
+
+**Biquads** (`src/dsp/biquad.rs`) are the classic RBJ cookbook formulas, normalised to `a0 = 1`, stored
+as `[b0, b1, b2, a1, a2]`, implemented as direct form II transposed:
+
+```rust
+y  = c[0]*x + st[0];
+st[0] = c[1]*x - c[3]*y + st[1];
+st[1] = c[2]*x - c[4]*y;
+```
+
+* `f64` throughout the DSP, `f32` at the buffer edges.
+* **Rust's `f64::sin_cos()` returns `(sin, cos)`** — deconstructing it the other way round gives a
+  response curve that looks flat and costs a day.  See the comment at `src/dsp/biquad.rs:112`.
+* Frequency limits: `MIN_F0_RATIO = 1e-6`, `MAX_F0_RATIO = 1 - 1e-3` of Nyquist, `Q` clamped to
+  0.05…200, gain to ±48 dB.  `Coefs::max_pole_radius()`/`check_stable()` reject anything that would
+  blow up; validation happens *before* a band is stored, so a definition and its sound can never drift
+  apart.
+* `response_db()` is evaluated on the unit circle by hand (`z⁻ᵏ = cos(kw) − j·sin(kw)`), which is why
+  no complex-number crate is needed.  A notch at its own frequency comes out at −297 dB, i.e. a
+  numerical zero.
+* Because of the bilinear transform the realised −3 dB width is not exactly `f0/Q`; `crossings_db()`
+  measures it on the designed coefficients and the GUI prints that, not the formula.
+
+**Live filter changes** (`src/dsp/chain.rs`).  Swapping coefficients, or clearing a filter's state,
+audibly clicks.  What works is cross-fading the **result**: each section keeps the old coefficients and
+the old state next to the new ones, runs both paths and mixes `yo + (yn − yo) * a` over
+`FADE_SEC = 0.006` s.  The new path starts from the old state (copying the state in is exactly what
+prevents the click).  This was tried with coefficient interpolation first and that does *not* help —
+the zero of a notch moves instantly.
+
+**Pump** (`src/dsp/pump.rs`): volume and probe amplitude follow their target with a one-pole ramp
+(`1 − exp(−1/(0.005·fs))`, i.e. ~5 ms), applied per frame, not per sample.  The probe is a phase
+accumulator (`phase += 2π·f/fs`, wrapped by `floor`), added centre-paned.  Soft clip
+`knee + (1 − knee)·tanh((|x| − knee)/(1 − knee))` with `knee = 0.92` by default (0 = hard clip) keeps
+a hot bell from crackling.
+
+**Resampler** (`src/dsp/resample.rs`): 64-phase polyphase bank from a windowed sinc,
+`CROSSINGS = 24` zero crossings per side (48 taps per phase), Kaiser window β = 9, passband kept to
+91 % of the lower Nyquist, single global normalisation so a low tone passes with unit gain.  The read
+position moves by `rate_in / rate_out` — writing `rate_out / rate_in` there makes a 44.1 kHz file play
+8.8 % too fast, and that was a real bug.  `push()` only emits frames whose whole 48-tap window is
+available, `flush()` runs the tail out.
+
+## Notes on the libraries
+
+*eframe/egui 0.37.* The GUI is immediate-mode, which is why there is no Qt and no system dependency.
+Things that are not obvious:
+
+* `SidePanel`/`TopBottomPanel` are gone; everything is `egui::Panel::left/right/top/bottom`.
+* `eframe::App` has `ui()` (required) and optional `logic()`; `update()` no longer exists.
+* `Ui::checkbox(&mut bool, text)` — bool first.
+* Menus close with `ui.close()`.
+* `egui::epaint::PathStroke` for stroked polylines; `Painter::text` takes `impl ToString`.
+* No `Window::modal`; plain `Window` + a `bool` is enough here.
+* Standard font has no `←→↑↓●` glyphs — the UI uses ASCII arrows and `*`.  `≈ ± ·` do exist.
+* `--shot` (screenshot mode) uses `ctx.request_screenshot(…)`.  A window the compositor considers
+  invisible gets no frames at all, so the mode also sends `ViewportCommand::RequestPaintWhileHidden`,
+  `request_repaint()` and `with_always_on_top()`, and takes the shot after **3** frames rather than
+  dozens.
+
+*cpal 0.18.* `SampleRate` is a plain `u32`; there is no `BuildError`/`OpenError` split any more, all
+errors are `cpal::Error`.  Rate selection has to go through `SupportedStreamConfigRange::contains_rate`
+and `with_sample_rate` (`choose_config` in `src/audio/device.rs` scores F32 and stereo).  Device ids
+(`alsa:pulse`, `alsa:hw:0,0`, …) are `Display` only — there is no `FromStr` — so the device picker
+matches by full id, by the part after the last `:`, or by a substring of the display name.
+Enumerating devices makes ALSA/JACK/OSS print their complaints to stderr; `QuietStderr` (fd 2 pointed
+at `/dev/null` for the duration) keeps that out of the terminal.
+
+*symphonia 0.6.* `MediaSource` exists for `std::fs::File` only (no `BufReader`).  The probe returns the
+`Box<dyn FormatReader>` directly.  `next_packet()` gives `Ok(None)` at the end, `ResetRequired` means
+the track list changed.  `copy_to_slice_interleaved()` converts to `f32` on the way out.  Tag names are
+`StandardTag::TrackTitle/Artist/Album/…`, and the enum is `#[non_exhaustive]`.  Duration comes from
+`track.num_frames / sample_rate`; `decode::peek()` reads only that plus the tags, which is what fills
+the playlist in the background without decoding whole albums.
+
+## Building
+
+```bash
+cargo build                      # debug
+cargo build --release            # release (LTO, single codegen unit, stripped)
+./build.sh                       # release + dist/*.tar.gz + dist/*.run (+ AppImage if possible)
+./build.sh --offline             # same, without network
+CARGO_TARGET_DIR=/tmp/t cargo build   # building on a network share is very slow
+```
+
+`cargo clippy --offline --all-targets` is clean; keep it that way.  Do **not** run
+`cargo clippy --fix` blindly — it once rewrote an index loop in the resampler into an `enumerate()`
+over the whole flat polyphase table, which compiles, is idiomatic, and is wrong.  Run the tests after
+any automatic fix.
+
+## Testing
+
+```bash
+cargo test                                      # everything, no music needed
+NM_TEST_MUSIK=/path/to/music cargo test         # decode tests against real files
+NM_TEST_MUSIK=/path/to/music cargo test --release
+```
+
+23 tests: `tests/test_dsp.rs` (biquad against analytic values, chain == direct cascade, live switching
+stays click-free, resampler length and aliasing, impossible filters refused),
+`tests/test_presets.rs` (factory preset, JSON round trip, tolerant loading, broken file reported, last
+settings file), `tests/test_decode.rs` (header peek, full decode length, "audio actually moves",
+chunk-wise reading, seeking, unsupported files, error messages — skipped when no music is configured),
+`tests/test_player.rs` (factory preset is live, filters survive an output change, bad bands are
+reported without a sound device), `tests/test_output.rs` (three seconds through the real device with
+zero dropouts, skipped on machines without one).
+
+`--selftest` runs the same analytic checks without a test harness, and is what CI runs first.
+
+### Measuring the real output (loopback)
+
+The end-to-end proof that the filter reaches the audible signal, done with a PipeWire null sink:
+
+```bash
+pactl load-module module-null-sink sink_name=nmloop sink_properties=device.description=NmLoopback
+ffmpeg -v error -f pulse -i nmloop.monitor -t 9 -ac 2 -ar 48000 -c:a pcm_s16le /tmp/rec.wav &
+PULSE_SINK=nmloop notched-music --device pulse --preset "Notched Music" /tmp/stim.wav
+```
+
+`/tmp/stim.wav` is a two-tone file (1 kHz and 4 kHz, both −14 dBFS).  Result: the 1 kHz reference stays
+at −14.02 dBFS while the notched 4 kHz tone falls to −123.63 dBFS.  When you do this yourself: record
+with `-c:a pcm_s16le` (a Python `wave` reader cannot open f32 WAVs) and keep the analysis window an
+integer number of periods, otherwise the measurement is dominated by spectral leakage.
+
+## Packaging
+
+`build.sh` produces `dist/notched-music-<version>-linux-<arch>/` and packs it twice: a `.tar.gz` and a
+`.run` that is the same tar.gz behind a nine-line shell header (`tail -n +<line> "$0" | tar xzf -`).
+The folder also gets a generated `notchedmusic.desktop`, the SVG icon, `install.sh` (links
+`~/.local/bin/notched-music`, installs the menu entry with an absolute `Exec`, `--uninstall` reverses
+it) and `README-FIRST.txt`.  An AppDir is assembled when `mksquashfs` exists and an AppImage when
+`appimagetool` does — GitHub Actions installs both, a normal desktop usually does not have them.
+
+The binary itself needs only `libasound` from the system, which is why one archive runs on any
+glibc-based x86-64 distribution.
+
+## CI
+
+`.github/workflows/ci.yml`: stable Rust on `ubuntu-latest`, `apt` for `libasound2-dev` and the
+libraries egui needs at runtime, then `cargo clippy -- -D warnings`, `cargo test`,
+`cargo run --release -- --selftest`, `./build.sh`, and `dist/*` as an artifact.  There is no audio
+device in the runner, so the tests that want one step aside instead of failing.
+
+## Port from the Python/Qt version
+
+Same engine, same preset JSON (`schema: 1`, three bands with `kind/freq/q/gain_db/order/enabled`), so
+presets can be copied over from `~/.config/notchedmusic/`.  Differences worth knowing: no ffmpeg (the
+decoder is built in), egui instead of Qt (hence ASCII-only labels), the device list comes from ALSA
+rather than PulseAudio, and the settings live in `settings.json` *and* `last-settings.json` instead of
+QSettings.

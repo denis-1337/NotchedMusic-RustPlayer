@@ -1,0 +1,118 @@
+# SPDX-License-Identifier: Apache-2.0
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  APPIMAGE_EXTRACT_AND_RUN: "1"
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: System packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config \
+            libasound2-dev libasound2-plugins \
+            libgl1 libegl1 libxkbcommon0 libdbus-1-3 libfontconfig1 \
+            fonts-dejavu-core \
+            squashfs-tools libfuse2 xvfb
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Lint
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Engine self test (no sound card needed)
+        run: cargo run --release -- --selftest
+
+      - name: Filter measurements
+        run: cargo run --release -- --report
+
+      - name: Tests
+        run: cargo test --release
+
+      - name: Window smoke test and screenshot
+        run: |
+          sudo apt-get install -y --no-install-recommends timidity freepats || true
+          ffmpeg -v error -f lavfi -i "sine=frequency=1000:duration=3" \
+                 -ac 2 -ar 48000 /tmp/tone.wav 2>/dev/null || true
+          xvfb-run -a -s "-screen 0 1400x900x24" \
+            ./target/release/notched-music --no-sound --shot docs/oberflaeche.png /tmp
+          test -s docs/oberflaeche.png
+
+      - name: appimagetool
+        run: |
+          curl -fsSLo appimagetool \
+            https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool
+          echo "$PWD" >> $GITHUB_PATH
+
+      - name: Pack
+        run: ./build.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: notched-music-linux
+          path: |
+            dist/*.tar.gz
+            dist/*.run
+            dist/*.AppImage
+          if-no-files-found: error
+
+      - name: Run the packed binary
+        run: |
+          mkdir -p /tmp/unpack
+          tar xf dist/*.tar.gz -C /tmp/unpack --strip-components=1
+          /tmp/unpack/notched-music --version
+          /tmp/unpack/notched-music --selftest
+          ./dist/*.run /tmp/selfrun >/dev/null
+          /tmp/selfrun/notched-music --version
+
+      - name: Summary
+        run: |
+          {
+            echo "### Built"
+            ls -l dist | sed 's/^/- `/; s/$/`/'
+            echo
+            echo "Shared libraries needed by the binary:"
+            ldd ./target/release/notched-music | sed 's/^\s*/- `/'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  musl-static:
+    # Nice to have: a fully static binary, for anyone worried about glibc
+    # versions.  Static ALSA is awkward, so this one is allowed to fail without
+    # turning the badge red.
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends \
+          musl-tools musl-dev pkg-config libasound2-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - name: Build (static)
+        run: cargo build --release --target x86_64-unknown-linux-musl
+      - name: Check
+        run: |
+          file target/x86_64-unknown-linux-musl/release/notched-music
+          target/x86_64-unknown-linux-musl/release/notched-music --selftest
+      - uses: actions/upload-artifact@v4
+        with:
+          name: notched-music-static-musl
+          path: target/x86_64-unknown-linux-musl/release/notched-music

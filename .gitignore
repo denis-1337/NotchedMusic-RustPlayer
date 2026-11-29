@@ -1,0 +1,6 @@
+/target
+dist/
+API.md
+*.run
+*.AppImage
+*.log

@@ -1,0 +1,16 @@
+[Desktop Entry]
+# SPDX-License-Identifier: Apache-2.0
+Type=Application
+Version=1.5
+Name=Notched Music
+GenericName=Music player with notch filters
+GenericName[de]=Musikspieler mit Sperrfiltern
+Comment=Cuts chosen frequencies out of music while it plays (tinnitus retraining)
+Comment[de]=Schneidet gewählte Frequenzen aus Musik heraus, während sie läuft (Tinnitus-Retraining)
+Exec=notched-music %F
+Icon=notchedmusic
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+Keywords=audio;player;notch;equalizer;tinnitus;notched;
+MimeType=audio/mpeg;audio/flac;audio/ogg;audio/x-m4a;audio/aac;audio/x-wav;
+StartupNotify=true

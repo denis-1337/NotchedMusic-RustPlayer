@@ -1,0 +1,15 @@
+NotchedMusic-LinuxPlayer
+Copyright 2026 the NotchedMusic-LinuxPlayer authors
+
+This product includes software developed at
+https://github.com/denis-1337/NotchedMusic-LinuxPlayer
+
+It implements the biquad filter cookbook by Robert Bristow-Johnson
+(https://webaudio.github.io/Audio-EQ-Cookbook/audio-eq-cookbook.html).
+
+Linked crates and their licences: eframe and egui (MIT), winit (Apache-2.0),
+cpal and the bundled PortAudio (MIT), symphonia (MPL-2.0), rubato replaced by
+our own resampler, serde (MIT or Apache-2.0), thiserror (MIT or Apache-2.0),
+directories (MIT or Apache-2.0), png (MIT or Apache-2.0), libc (MIT or
+Apache-2.0).  Audio output uses the system ALSA library (LGPL-2.1); the
+dynamic linker loads it at runtime, no part of it is redistributed here.

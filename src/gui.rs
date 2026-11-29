@@ -1,0 +1,1727 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The window: playlist, transport, three filter panels, response plot, probe
+//! tone, presets and audio settings.
+//!
+//! Everything here is immediate mode: the widgets are rebuilt every frame from
+//! `self.bands` (a mirror of what the audio thread is running) and from
+//! `self.status` (a snapshot taken from the player 10–20 times a second).
+
+use std::collections::HashMap;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+use eframe::CreationContext;
+use egui::{Align2, Color32, Key, RichText, ScrollArea, TextEdit, Ui, Window, vec2};
+
+use crate::decode;
+use crate::dsp::{Band, FilterKind, MAX_ORDER, N_BANDS};
+use crate::player::{
+    Output, Player, PlayerEvent, Repeat, State, Status, Track, load_playlist, save_playlist,
+};
+use crate::plot::{self, band_color};
+use crate::presets::{self, Preset, PresetInfo};
+use crate::{PROJECT_URL, VERSION};
+
+/// Skip length of the ← / → keys, in seconds.
+const SEEK_SEC: f64 = 5.0;
+
+// --------------------------------------------------------------- settings ---
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Settings {
+    pub device_id: Option<String>,
+    pub rate: u32,
+    pub volume: f64,
+    pub knee: f64,
+    pub window: [f32; 2],
+    pub last_dir: String,
+    pub preset: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            device_id: None,
+            rate: 48000,
+            volume: 1.0,
+            knee: 0.92,
+            window: [1200.0, 780.0],
+            last_dir: default_music_dir(),
+            preset: String::new(),
+        }
+    }
+}
+
+fn default_music_dir() -> String {
+    std::env::var("HOME")
+        .map(|h| {
+            let music = PathBuf::from(&h).join("Music");
+            if music.is_dir() {
+                music.display().to_string()
+            } else {
+                h
+            }
+        })
+        .unwrap_or_else(|_| ".".into())
+}
+
+fn settings_path() -> PathBuf {
+    presets::user_config_dir().join("settings.json")
+}
+
+fn load_settings() -> Settings {
+    std::fs::read_to_string(settings_path())
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default()
+}
+
+fn write_settings(s: &Settings) {
+    if let Ok(text) = serde_json::to_string_pretty(s) {
+        let path = settings_path();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let _ = std::fs::write(path, text);
+    }
+}
+
+// -------------------------------------------------------------------- app ---
+
+pub struct App {
+    player: Player,
+    settings: Settings,
+    bands: [Band; N_BANDS],
+    selected: usize,
+    drag: Option<usize>,
+    status: Status,
+    tracks: Vec<Track>,
+    sel_row: Option<usize>,
+    preset_cache: Vec<PresetInfo>,
+    active_preset: String,
+    devices: Vec<crate::audio::device::DeviceInfo>,
+    // dialogs
+    show_shortcuts: bool,
+    show_about: bool,
+    browse: Option<Browse>,
+    save_list: Option<String>,
+    load_list: Option<String>,
+    preset_name: Option<String>,
+    delete_preset: Option<String>,
+    // feedback
+    flash: String,
+    flash_at: Option<Instant>,
+    error: Option<String>,
+    last_poll: Instant,
+    dirty_since: Option<Instant>,
+    saved_at: Option<Instant>,
+    muted: bool,
+    volume_before_mute: f64,
+    /// `--shot`: write one frame to this file and exit.
+    shot: Option<PathBuf>,
+    shot_sent: bool,
+    shot_done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    frames: usize,
+    /// Tags and lengths found by the background lookup, by file.
+    meta: HashMap<PathBuf, Meta>,
+    meta_job: Sender<Vec<PathBuf>>,
+    meta_done: Receiver<(PathBuf, Meta)>,
+}
+
+/// What the background lookup reads out of a file header.
+#[derive(Clone, Default)]
+struct Meta {
+    title: Option<String>,
+    artist: Option<String>,
+    album: Option<String>,
+    duration: f64,
+}
+
+/// Simple built-in file browser (no portal dependency, works on Wayland).
+/// Simple built-in file browser (no portal dependency, works on Wayland).
+struct Browse {
+    dir: PathBuf,
+}
+
+impl App {
+    pub fn new(
+        cc: &CreationContext,
+        paths: Vec<PathBuf>,
+        preset: Option<String>,
+        mut output: Output,
+        no_sound: bool,
+        shot: Option<PathBuf>,
+    ) -> App {
+        let mut settings = load_settings();
+        if output.device_id.is_none() {
+            output.device_id = settings.device_id.clone();
+        } else {
+            settings.device_id = output.device_id.clone();
+        }
+        if output.rate == 0 {
+            output.rate = settings.rate;
+        } else {
+            settings.rate = output.rate;
+        }
+        output.silent = no_sound;
+
+        let player = Player::with_output(output);
+        // Tags and lengths come from a helper thread: opening one file is
+        // cheap, but a few hundred of them would freeze the window.
+        let (meta_tx, meta_job_rx) = channel::<Vec<PathBuf>>();
+        let (done_tx, meta_rx) = channel();
+        std::thread::Builder::new()
+            .name("nm-meta".into())
+            .spawn(move || {
+                while let Ok(batch) = meta_job_rx.recv() {
+                    for path in batch {
+                        let (tags, duration) = decode::peek(&path);
+                        let meta = Meta {
+                            title: tags.title,
+                            artist: tags.artist,
+                            album: tags.album,
+                            duration,
+                        };
+                        if done_tx.send((path, meta)).is_err() {
+                            return;
+                        }
+                    }
+                }
+            })
+            .ok();
+
+        let mut app = App {
+            player,
+            status: Status::default(),
+            bands: [Band::default(), Band::default(), Band::default()],
+            selected: 0,
+            drag: None,
+            tracks: Vec::new(),
+            sel_row: None,
+            preset_cache: Vec::new(),
+            active_preset: String::new(),
+            devices: Vec::new(),
+            show_shortcuts: false,
+            show_about: false,
+            browse: None,
+            save_list: None,
+            load_list: None,
+            preset_name: None,
+            delete_preset: None,
+            flash: String::new(),
+            flash_at: None,
+            error: None,
+            last_poll: Instant::now(),
+            dirty_since: None,
+            saved_at: None,
+            muted: false,
+            volume_before_mute: 1.0,
+            shot,
+            shot_sent: false,
+            shot_done: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            frames: 0,
+            meta: HashMap::new(),
+            meta_job: meta_tx,
+            meta_done: meta_rx,
+            settings: settings.clone(),
+        };
+
+        // Start-up preset: command line, then the stored one, then the factory
+        // preset with the 4 kHz notch at Q 2.8.
+        let start = preset
+            .as_deref()
+            .and_then(|name| {
+                presets::load_all()
+                    .into_iter()
+                    .find(|p| p.preset.name.eq_ignore_ascii_case(name))
+                    .map(|p| p.preset)
+            })
+            .or_else(presets::load_last_settings)
+            .unwrap_or_else(Preset::factory);
+        let name = start.name.clone();
+        if let Err(e) = app.player.apply_preset(&start) {
+            app.error = Some(format!("preset \"{name}\": {e}"));
+        }
+        app.settings.volume = start.volume.unwrap_or(app.settings.volume);
+        app.settings.knee = start.knee.unwrap_or(app.settings.knee);
+        app.active_preset = name;
+        app.bands = app.player.bands();
+        app.devices = Player::devices();
+        app.preset_cache = presets::load_all();
+        if !paths.is_empty() {
+            app.add_paths(&paths);
+        }
+        let _ = cc;
+        app
+    }
+
+    // ------------------------------------------------------------ playlist --
+
+    /// Add files or folders.  A list that was still empty starts right away,
+    /// and so does adding while something is already playing; adding to a
+    /// stopped list leaves the current track alone.
+    fn add_paths(&mut self, paths: &[PathBuf]) {
+        let was_empty = self.player.tracks().is_empty();
+        let playing = matches!(self.status.state, State::Playing);
+        let n = self.player.add_paths(paths, was_empty || playing);
+        self.tracks = self.player.tracks().to_vec();
+        if n > 0 {
+            self.probe_meta(paths);
+            self.apply_meta();
+        }
+        if n == 0 {
+            self.flash("no playable audio file found there");
+        } else {
+            self.flash(&format!("added {n} file{}", if n == 1 { "" } else { "s" }));
+        }
+    }
+
+    /// Ask the helper thread for tags and lengths of everything in `paths`
+    /// (folders are expanded here, the thread only ever sees single files).
+    fn probe_meta(&self, paths: &[PathBuf]) {
+        let files = decode::expand_paths(paths);
+        let _ = self.meta_job.send(files);
+    }
+
+    /// Copy whatever the helper thread found into the visible rows.
+    fn apply_meta(&mut self) {
+        while let Ok((path, meta)) = self.meta_done.try_recv() {
+            self.meta.insert(path, meta);
+        }
+        if self.meta.is_empty() {
+            return;
+        }
+        for row in &mut self.tracks {
+            let Some(meta) = self.meta.get(&row.path) else {
+                continue;
+            };
+            if let Some(title) = &meta.title {
+                row.title.clone_from(title);
+            }
+            if row.artist.is_none() {
+                row.artist.clone_from(&meta.artist);
+            }
+            if row.album.is_none() {
+                row.album.clone_from(&meta.album);
+            }
+            if row.duration <= 0.0 && meta.duration > 0.0 {
+                row.duration = meta.duration;
+            }
+        }
+    }
+
+    fn remove_row(&mut self, row: usize) {
+        self.player.remove_row(row);
+        self.tracks = self.player.tracks().to_vec();
+        self.sel_row = None;
+    }
+
+    fn move_row(&mut self, from: usize, to: usize) {
+        self.player.move_row(from, to);
+        self.tracks = self.player.tracks().to_vec();
+        self.sel_row = Some(to);
+    }
+
+    // -------------------------------------------------------------- filters --
+
+    fn apply_band(&mut self, index: usize, band: Band) {
+        match self.player.set_band(index, &band) {
+            Ok(()) => {
+                self.bands[index] = band;
+                self.error = None;
+                self.touch();
+            }
+            Err(e) => self.error = Some(format!("filter {}: {e}", index + 1)),
+        }
+    }
+
+    fn freq_limit(&self) -> f64 {
+        (self.status.sample_rate.min(44100.0) * 0.5).min(22050.0) * 0.98
+    }
+
+    /// Remember that something is worth storing in “Last Settings”.
+    fn touch(&mut self) {
+        self.dirty_since = Some(Instant::now());
+    }
+
+    fn flash(&mut self, text: &str) {
+        self.flash = text.to_string();
+        self.flash_at = Some(Instant::now());
+    }
+
+    fn save_now(&mut self) {
+        presets::save_last_settings(&self.player.current_state());
+        self.settings.device_id = self.player.output().device_id.clone();
+        self.settings.rate = self.player.output().rate;
+        self.settings.volume = self.player.volume();
+        self.settings.knee = self.player.knee();
+        write_settings(&self.settings);
+        self.dirty_since = None;
+        self.saved_at = Some(Instant::now());
+    }
+
+    fn use_preset(&mut self, info: &PresetInfo) {
+        match self.player.apply_preset(&info.preset) {
+            Ok(()) => {
+                self.bands = self.player.bands();
+                self.active_preset = info.preset.name.clone();
+                self.error = None;
+                let name = self.active_preset.clone();
+                self.flash(&format!("preset “{name}”"));
+                self.touch();
+            }
+            Err(e) => self.error = Some(e.to_string()),
+        }
+    }
+
+    fn save_preset_as(&mut self, name: &str) {
+        let mut p = self.player.current_state();
+        p.name = name.to_string();
+        match presets::save_user(&p) {
+            Ok(path) => {
+                self.preset_cache = presets::load_all();
+                self.active_preset = name.to_string();
+                self.flash(&format!("saved \"{name}\" -> {}", path.display()));
+            }
+            Err(e) => self.error = Some(e),
+        }
+    }
+
+    // ---------------------------------------------------------------- frames --
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        self.status = self.player.status();
+        self.apply_meta();
+        for ev in self.player.drain_events() {
+            match ev {
+                PlayerEvent::TrackStarted(i) => self.sel_row = Some(i),
+                PlayerEvent::TrackFinished(_) | PlayerEvent::Idle => {}
+                PlayerEvent::Stopped => {}
+                PlayerEvent::Error(text) => self.error = Some(text),
+            }
+        }
+        if self.last_poll.elapsed() > Duration::from_millis(4000) {
+            self.last_poll = Instant::now();
+            self.preset_cache = presets::load_all();
+        }
+        if let Some(at) = self.flash_at {
+            if at.elapsed() > Duration::from_secs(6) {
+                self.flash.clear();
+                self.flash_at = None;
+            }
+        }
+        if let Some(at) = self.saved_at {
+            if at.elapsed() > Duration::from_secs(3) {
+                self.saved_at = None;
+            }
+        }
+        if self.dirty_since.map(|a| a.elapsed() > Duration::from_millis(900)).unwrap_or(false) {
+            self.save_now();
+        }
+        let every = if self.status.state == State::Playing {
+            Duration::from_millis(60)
+        } else {
+            Duration::from_millis(250)
+        };
+        ctx.request_repaint_after(every);
+    }
+
+    /// `--shot`: grab one rendered frame, save it as PNG and close down.
+    fn take_shot(&mut self, ctx: &egui::Context) -> bool {
+        use std::sync::atomic::Ordering;
+        let Some(path) = self.shot.clone() else {
+            return false;
+        };
+        self.frames += 1;
+        // A window that sits behind others is "occluded", and then the backend
+        // runs the logic but paints nothing — no pixels, no screenshot.  Ask for
+        // the paint explicitly; that is what a headless documentation run needs.
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+        ctx.request_repaint();
+        ctx.request_repaint_after(std::time::Duration::from_millis(30));
+        if self.shot_done.load(Ordering::Relaxed) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return true;
+        }
+        if !self.shot_sent && self.frames >= 3 {
+            self.shot_sent = true;
+            let flag = self.shot_done.clone();
+            ctx.request_screenshot(move |img| {
+                match write_png(&path, &img) {
+                    Ok(()) => eprintln!("screenshot written: {}", path.display()),
+                    Err(e) => eprintln!("screenshot failed: {e}"),
+                }
+                flag.store(true, Ordering::Relaxed);
+            });
+        }
+        true
+    }
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        let typing = ctx.memory(|m| m.focused().is_some());
+        let pressed = |key: Key, cmd: bool, alt: bool, shift: bool| -> bool {
+            if typing {
+                return false;
+            }
+            ctx.input(|i| {
+                i.key_pressed(key)
+                    && i.modifiers.command == cmd
+                    && i.modifiers.alt == alt
+                    && i.modifiers.shift == shift
+            })
+        };
+        if pressed(Key::Q, true, false, false) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        if pressed(Key::O, true, false, false) {
+            self.browse = Some(Browse {
+                dir: PathBuf::from(self.settings.last_dir.clone()),
+            });
+            return;
+        }
+        // Ctrl+Shift+O: everything audio in the folder you were last in.
+        if pressed(Key::O, true, false, true) {
+            let dir = PathBuf::from(self.settings.last_dir.clone());
+            let before = self.tracks.len();
+            self.add_paths(&[dir]);
+            let added = self.tracks.len().saturating_sub(before);
+            self.flash(&format!("{added} files from that folder added"));
+            return;
+        }
+        // Ctrl+R: back to the factory filter.
+        if pressed(Key::R, true, false, false) {
+            let factory = Preset::factory();
+            let name = factory.name.clone();
+            if self.player.apply_preset(&factory).is_ok() {
+                self.bands = self.player.bands();
+                self.active_preset = name.clone();
+                self.touch();
+                self.flash(&format!("back to “{name}”"));
+            }
+            return;
+        }
+        // Ctrl+Shift+S: store the current filters as a preset.
+        if pressed(Key::S, true, false, true) {
+            let start = self.active_preset.clone();
+            self.preset_name = Some(start);
+            return;
+        }
+        if pressed(Key::F1, false, false, false) {
+            self.show_shortcuts = !self.show_shortcuts;
+            return;
+        }
+        if pressed(Key::Escape, false, false, false) {
+            if self.browse.is_some()
+                || self.preset_name.is_some()
+                || self.delete_preset.is_some()
+                || self.save_list.is_some()
+                || self.load_list.is_some()
+            {
+                self.browse = None;
+                self.preset_name = None;
+                self.delete_preset = None;
+                self.save_list = None;
+                self.load_list = None;
+            } else if self.show_shortcuts || self.show_about {
+                self.show_shortcuts = false;
+                self.show_about = false;
+            } else {
+                self.player.stop();
+            }
+            return;
+        }
+        if pressed(Key::Space, false, false, false) {
+            self.player.toggle_play();
+        } else if pressed(Key::ArrowLeft, false, false, false) {
+            self.player.nudge(-SEEK_SEC);
+        } else if pressed(Key::ArrowRight, false, false, false) {
+            self.player.nudge(SEEK_SEC);
+        } else if pressed(Key::ArrowLeft, true, false, false) {
+            self.player.prev();
+        } else if pressed(Key::ArrowRight, true, false, false) {
+            self.player.next();
+        } else if pressed(Key::ArrowUp, false, false, false) {
+            self.change_volume(5.0);
+        } else if pressed(Key::ArrowDown, false, false, false) {
+            self.change_volume(-5.0);
+        } else if pressed(Key::ArrowUp, false, true, false) {
+            self.change_volume(1.0);
+        } else if pressed(Key::ArrowDown, false, true, false) {
+            self.change_volume(-1.0);
+        } else if pressed(Key::M, false, false, false) {
+            self.toggle_mute();
+        } else if pressed(Key::B, false, false, false) {
+            let on = !self.player.bypass();
+            self.player.set_bypass(on);
+            self.flash(if on { "filters bypassed" } else { "filters active" });
+        } else if pressed(Key::R, false, false, false) {
+            let next = match self.player.repeat() {
+                Repeat::None => Repeat::All,
+                Repeat::All => Repeat::One,
+                Repeat::One => Repeat::None,
+            };
+            self.player.set_repeat(next);
+            self.touch();
+        } else if pressed(Key::S, false, false, false) {
+            let on = !self.player.random();
+            self.player.set_random(on);
+            self.touch();
+        } else if pressed(Key::Delete, false, false, false) {
+            if let Some(row) = self.sel_row {
+                self.remove_row(row);
+            }
+        } else if pressed(Key::Home, false, false, false) {
+            self.player.seek(0.0);
+        } else {
+            for (n, key) in [0usize, 1, 2].into_iter().zip([Key::Num1, Key::Num2, Key::Num3]) {
+                if pressed(key, false, false, false) {
+                    self.selected = n;
+                }
+            }
+        }
+    }
+
+    fn change_volume(&mut self, db: f64) {
+        self.muted = false;
+        let now = self.player.volume();
+        let db_now = 20.0 * (now.max(1e-6)).log10();
+        self.player.set_volume_db((db_now + db).clamp(-60.0, 6.0));
+        self.touch();
+    }
+
+    fn toggle_mute(&mut self) {
+        if self.muted {
+            let v = self.volume_before_mute;
+            self.player.set_volume(v);
+            self.muted = false;
+        } else {
+            self.volume_before_mute = self.player.volume();
+            self.player.set_volume(0.0);
+            self.muted = true;
+        }
+        self.touch();
+    }
+
+    // ------------------------------------------------------------- the look --
+
+    fn menu_bar(&mut self, ui: &mut Ui) {
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("File", |ui| {
+                if ui.button("Add files…      Ctrl+O").clicked() {
+                    self.browse = Some(Browse {
+                        dir: PathBuf::from(self.settings.last_dir.clone()),
+                    });
+                    ui.close();
+                }
+                if ui.button("Save playlist…").clicked() {
+                    self.save_list = Some(self.settings.last_dir.clone());
+                    ui.close();
+                }
+                if ui.button("Load playlist…").clicked() {
+                    self.load_list = Some(self.settings.last_dir.clone());
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Clear playlist").clicked() {
+                    self.player.clear();
+                    self.tracks.clear();
+                    self.sel_row = None;
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Quit           Ctrl+Q").clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+
+            ui.menu_button("Playback", |ui| {
+                let st = self.status.state;
+                if ui
+                    .button(if st == State::Playing {
+                        "Pause            Space"
+                    } else {
+                        "Play             Space"
+                    })
+                    .clicked()
+                {
+                    self.player.toggle_play();
+                    ui.close();
+                }
+                if ui.button("Stop             Esc").clicked() {
+                    self.player.stop();
+                    ui.close();
+                }
+                if ui.button("Previous track    Ctrl+Left").clicked() {
+                    self.player.prev();
+                    ui.close();
+                }
+                if ui.button("Next track        Ctrl+Right").clicked() {
+                    self.player.next();
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Repeat: off").clicked() {
+                    self.player.set_repeat(Repeat::None);
+                    self.touch();
+                    ui.close();
+                }
+                if ui.button("Repeat: all").clicked() {
+                    self.player.set_repeat(Repeat::All);
+                    self.touch();
+                    ui.close();
+                }
+                if ui.button("Repeat: one").clicked() {
+                    self.player.set_repeat(Repeat::One);
+                    self.touch();
+                    ui.close();
+                }
+                ui.separator();
+                let mut rnd = self.player.random();
+                if ui.checkbox(&mut rnd, "Shuffle").changed() {
+                    self.player.set_random(rnd);
+                    self.touch();
+                }
+                let mut bp = self.player.bypass();
+                if ui.checkbox(&mut bp, "Bypass all filters   B").changed() {
+                    self.player.set_bypass(bp);
+                }
+            });
+
+            ui.menu_button("Filters", |ui| {
+                for i in 0..N_BANDS {
+                    let mut enabled = self.bands[i].enabled;
+                    let label = format!(
+                        "Filter {} — {}",
+                        i + 1,
+                        self.bands[i].kind.label()
+                    );
+                    if ui.checkbox(&mut enabled, label).changed() {
+                        let mut b = self.bands[i];
+                        b.enabled = enabled;
+                        self.apply_band(i, b);
+                    }
+                }
+                ui.separator();
+                if ui.button("Select filter 1    1").clicked() {
+                    self.selected = 0;
+                    ui.close();
+                }
+                if ui.button("Select filter 2    2").clicked() {
+                    self.selected = 1;
+                    ui.close();
+                }
+                if ui.button("Select filter 3    3").clicked() {
+                    self.selected = 2;
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Reset filters to factory preset").clicked() {
+                    let factory = Preset::factory();
+                    let name = factory.name.clone();
+                    if self.player.apply_preset(&factory).is_ok() {
+                        self.bands = self.player.bands();
+                        self.active_preset = name.clone();
+                        self.flash(&format!("back to “{name}”"));
+                        self.touch();
+                    }
+                    ui.close();
+                }
+            });
+
+            ui.menu_button("Presets", |ui| {
+                let cache = self.preset_cache.clone();
+                let mut pick: Option<usize> = None;
+                let mut del: Option<String> = None;
+                for (n, info) in cache.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        let marker = if info.preset.name == self.active_preset {
+                            "*"
+                        } else {
+                            " "
+                        };
+                        let mut text = format!("{marker} {}", info.preset.name);
+                        if !info.editable {
+                            text.push_str("  (read-only)");
+                        }
+                        if ui.button(text).clicked() {
+                            pick = Some(n);
+                        }
+                        if info.editable && ui.button("delete").clicked() {
+                            del = Some(info.preset.name.clone());
+                        }
+                    });
+                }
+                ui.separator();
+                if ui.button("Save current as…").clicked() {
+                    self.preset_name = Some(String::new());
+                    ui.close();
+                }
+                if let Some(n) = pick {
+                    let info = cache[n].clone();
+                    self.use_preset(&info);
+                    ui.close();
+                }
+                if let Some(name) = del {
+                    self.delete_preset = Some(name);
+                    ui.close();
+                }
+            });
+
+            ui.menu_button("Audio", |ui| {
+                let cur = self.player.output();
+                let cur_id = cur.device_id.clone();
+                let cur_rate = cur.rate;
+                let devices = self.devices.clone();
+                if ui.button("refresh devices").clicked() {
+                    self.devices = Player::devices();
+                    self.flash("device list refreshed");
+                }
+                let mut pick: Option<Option<String>> = None;
+                let mut rate: Option<u32> = None;
+                for d in &devices {
+                    let mark = if d.id == cur_id.clone().unwrap_or_default() || (cur_id.is_none() && d.is_default) {
+                        "*"
+                    } else {
+                        " "
+                    };
+                    let label = format!("{mark} {}  [{} ch]", d.name, d.max_channels);
+                    if ui.button(label).clicked() {
+                        pick = Some(if d.is_default && cur_id.is_none() {
+                            None
+                        } else {
+                            Some(d.id.clone())
+                        });
+                    }
+                }
+                ui.separator();
+                ui.label("Sample rate");
+                for r in crate::audio::device::OFFERED_RATES {
+                    let mark = if r == cur_rate { "*" } else { " " };
+                    if ui.button(format!("{mark} {r} Hz")).clicked() {
+                        rate = Some(r);
+                    }
+                }
+                ui.separator();
+                ui.label(format!("backend: {}", Player::backend()));
+                ui.label(format!("running at: {:.0} Hz", self.status.sample_rate));
+                if let Some(id) = pick {
+                    let mut out = self.player.output().clone();
+                    out.device_id = id;
+                    if let Err(e) = self.player.set_output(out) {
+                        self.error = Some(e);
+                    } else {
+                        self.touch();
+                    }
+                    ui.close();
+                }
+                if let Some(r) = rate {
+                    let mut out = self.player.output().clone();
+                    out.rate = r;
+                    if let Err(e) = self.player.set_output(out) {
+                        self.error = Some(e);
+                    } else {
+                        self.touch();
+                    }
+                    ui.close();
+                }
+            });
+
+            ui.menu_button("?", |ui| {
+                if ui.button("Keyboard shortcuts    F1").clicked() {
+                    self.show_shortcuts = true;
+                    ui.close();
+                }
+                if ui.button("About").clicked() {
+                    self.show_about = true;
+                    ui.close();
+                }
+                if ui.button("Open project page").clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::same_tab(PROJECT_URL));
+                    ui.close();
+                }
+            });
+        });
+    }
+
+    fn transport(&mut self, ui: &mut Ui) {
+        let st = self.status.clone();
+        ui.horizontal(|ui| {
+            if ui.button("|<  prev").on_hover_text("Ctrl+Left").clicked() {
+                self.player.prev();
+            }
+            let playing = st.state == State::Playing;
+            let label = if playing { "|| pause" } else { ">  play" };
+            if ui.add(egui::Button::new(RichText::new(label).strong())).clicked() {
+                self.player.toggle_play();
+            }
+            if ui.button("[ ] stop").on_hover_text("Esc").clicked() {
+                self.player.stop();
+            }
+            if ui.button("next  >|").on_hover_text("Ctrl+Right").clicked() {
+                self.player.next();
+            }
+            ui.separator();
+            let mut pos = st.position;
+            let dur = st.duration.max(0.0);
+            let slider = ui.add_enabled(
+                dur > 0.0,
+                egui::Slider::new(&mut pos, 0.0..=dur.max(0.001))
+                    .show_value(false)
+                    .text(fmt_time(st.position))
+                    .suffix(format!(" / {}", fmt_time(dur))),
+            );
+            if slider.changed() {
+                self.player.seek(pos);
+            }
+            ui.separator();
+            let mut db = 20.0 * (self.player.volume().max(1e-6)).log10();
+            let vol = ui.add(
+                egui::Slider::new(&mut db, -60.0..=6.0)
+                    .text("volume")
+                    .suffix(" dB")
+                    .custom_formatter(|v, _| format!("{v:+.1}")),
+            );
+            if vol.changed() {
+                self.muted = false;
+                self.player.set_volume_db(db);
+                self.touch();
+            }
+            let mute_label = if self.muted { "muted" } else { "mute" };
+            if ui.checkbox(&mut self.muted, mute_label).on_hover_text("M").changed() {
+                self.toggle_mute();
+            }
+        });
+    }
+
+    fn playlist(&mut self, ui: &mut Ui) {
+        let mut play_row: Option<usize> = None;
+        let mut move_cmd: Option<(usize, usize)> = None;
+        ui.horizontal(|ui| {
+            if ui.button("Add…").on_hover_text("Ctrl+O — or drop files anywhere").clicked() {
+                self.browse = Some(Browse {
+                    dir: PathBuf::from(self.settings.last_dir.clone()),
+                });
+            }
+            if ui.button("Remove").on_hover_text("Delete").clicked() {
+                if let Some(row) = self.sel_row {
+                    self.remove_row(row);
+                }
+            }
+            if ui.button("Up").clicked() {
+                if let Some(row) = self.sel_row {
+                    if row > 0 {
+                        move_cmd = Some((row, row - 1));
+                    }
+                }
+            }
+            if ui.button("Down").clicked() {
+                if let Some(row) = self.sel_row {
+                    if row + 1 < self.tracks.len() {
+                        move_cmd = Some((row, row + 1));
+                    }
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(format!("{} files", self.tracks.len()));
+            });
+        });
+        ui.separator();
+
+        let current = self.status.index;
+        let sel = self.sel_row;
+        ScrollArea::vertical()
+            .id_salt("playlist")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for (row, track) in self.tracks.iter().enumerate() {
+                    let is_now = row as i64 == current;
+                    let text = if row == 0 || (row % 50 == 0) {
+                        header_row(row, track, is_now)
+                    } else {
+                        row_label(row, track, is_now)
+                    };
+                    let resp = ui
+                        .selectable_value(&mut self.sel_row, Some(row), text)
+                        .on_hover_text(track.path.display().to_string());
+                    if resp.double_clicked() {
+                        play_row = Some(row);
+                    }
+                }
+            });
+        let _ = sel;
+        if let Some(row) = play_row {
+            self.player.play_index(row);
+        }
+        if let Some((from, to)) = move_cmd {
+            self.move_row(from, to);
+        }
+    }
+
+    fn band_panels(&mut self, ui: &mut Ui) {
+        let mut events: Vec<(usize, Band)> = Vec::new();
+        let mut select: Option<usize> = None;
+        let selected = self.selected;
+        let limit = self.freq_limit().max(2000.0);
+        let bands: Vec<Band> = self.bands.to_vec();
+        let alt = ui.input(|i| i.modifiers.alt);
+        let fine = if alt { 0.01 } else { 1.0 };
+        // Columns, not a horizontal row: each column clips and wraps its own
+        // text, so a narrow window never paints one filter on top of the next.
+        ui.columns(N_BANDS, |columns| {
+            for (i, column) in columns.iter_mut().enumerate() {
+                let mut band = bands[i];
+                let before = band;
+                egui::Frame::group(column.style())
+                    .fill(if i == selected {
+                        Color32::from_rgb(40, 46, 58)
+                    } else {
+                        Color32::from_rgb(26, 28, 34)
+                    })
+                    .inner_margin(8.0)
+                    .show(column, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(egui::Label::new(
+                                    RichText::new(format!("Filter {}", i + 1))
+                                        .strong()
+                                        .color(band_color(i)),
+                                ))
+                                .clicked()
+                            {
+                                select = Some(i);
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.checkbox(&mut band.enabled, "")
+                                        .on_hover_text("filter on/off");
+                                },
+                            );
+                        });
+                        ui.separator();
+
+                        let kind0 = band.kind;
+                        egui::ComboBox::from_id_salt(("kind", i))
+                            .selected_text(kind0.label())
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut band.kind,
+                                    FilterKind::Notch,
+                                    "Notch (cut out a tone)",
+                                );
+                                ui.selectable_value(
+                                    &mut band.kind,
+                                    FilterKind::Bell,
+                                    "Bell (soften or boost a band)",
+                                );
+                            });
+
+                        ui.horizontal(|ui| {
+                            ui.label("freq");
+                            ui.add(
+                                egui::DragValue::new(&mut band.freq)
+                                    .speed(fine)
+                                    .suffix(" Hz")
+                                    .min_decimals(2)
+                                    .max_decimals(2)
+                                    .range(1.0..=limit),
+                            )
+                            .on_hover_text("drag, or type a value\nhold Alt for 0.01 Hz steps");
+                        });
+                        ui.add(
+                            egui::Slider::new(&mut band.freq, 20.0..=limit)
+                                .logarithmic(true)
+                                .show_value(false),
+                        );
+
+                        let bw = band.bandwidth_hz();
+                        let width_hint = if bw.is_finite() && bw > 0.0 {
+                            format!("width ≈ {}", fmt_hz(bw))
+                        } else {
+                            "width".to_string()
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label("Q");
+                            ui.add(
+                                egui::DragValue::new(&mut band.q)
+                                    .speed(0.05)
+                                    .range(0.05..=200.0)
+                                    .min_decimals(2)
+                                    .max_decimals(3),
+                            );
+                            ui.label(RichText::new(&width_hint).weak().size(11.0));
+                        });
+                        ui.add(egui::Slider::new(&mut band.q, 0.05..=48.0));
+
+                        ui.horizontal(|ui| {
+                            ui.label("order");
+                            egui::ComboBox::from_id_salt(("order", i))
+                                .selected_text(format!("{}x", band.order))
+                                .show_ui(ui, |ui| {
+                                    for o in 1..=MAX_ORDER {
+                                        ui.selectable_value(&mut band.order, o, format!("{o}x"));
+                                    }
+                                });
+                        });
+                        let hint = if band.kind == FilterKind::Bell {
+                            "bell: gain sets the level, order the width"
+                        } else {
+                            "notch: order sets the depth"
+                        };
+                        ui.label(RichText::new(hint).weak().size(11.0));
+
+                        let bell = band.kind == FilterKind::Bell;
+                        ui.add_enabled_ui(bell, |ui| {
+                            ui.add(
+                                egui::Slider::new(&mut band.gain_db, -48.0..=48.0)
+                                    .text("gain")
+                                    .suffix(" dB")
+                                    .show_value(false),
+                            );
+                        });
+                    });
+                if band != before {
+                    events.push((i, band));
+                }
+            }
+        });
+        for (i, band) in events {
+            self.apply_band(i, band);
+        }
+        if let Some(i) = select {
+            self.selected = i;
+        }
+    }
+
+    fn probe_panel(&mut self, ui: &mut Ui) {
+        let mut probe = self.player.probe();
+        let before = probe;
+        let mut copy_to_filter = false;
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Probe tone — find the frequency that bothers you").strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .button("Copy to filter")
+                        .on_hover_text("Sets the selected filter to this frequency and turns it on")
+                        .clicked()
+                    {
+                        copy_to_filter = true;
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut probe.enabled, "on");
+                let alt = ui.input(|i| i.modifiers.alt);
+                let fine = if alt { 0.01 } else { 1.0 };
+                ui.add(
+                    egui::DragValue::new(&mut probe.freq)
+                        .speed(fine)
+                        .suffix(" Hz")
+                        .min_decimals(2)
+                        .max_decimals(2)
+                        .range(20.0..=20000.0),
+                );
+                ui.add(egui::Slider::new(&mut probe.freq, 20.0..=20000.0).logarithmic(true));
+                ui.add(
+                    egui::Slider::new(&mut probe.level_db, -60.0..=0.0)
+                        .text("level")
+                        .suffix(" dBFS"),
+                );
+            });
+            let target = plot::fmt_freq(probe.freq);
+            let _ = target;
+            ui.label(
+                RichText::new(
+                    "Turn it on and sweep: the tone gets loudest where your notch has to sit. Then copy it into filter 1 and raise the order until it disappears.",
+                )
+                .weak()
+                .size(11.0),
+            );
+        });
+        if probe != before {
+            self.player.set_probe(probe);
+            self.touch();
+        }
+        if copy_to_filter {
+            let mut b = self.bands[self.selected];
+            b.freq = self.player.probe().freq;
+            b.enabled = true;
+            self.apply_band(self.selected, b);
+            let f = plot::fmt_freq(b.freq);
+            self.flash(&format!("filter {} -> {}", self.selected + 1, f));
+        }
+    }
+
+    fn status_bar(&mut self, ui: &mut Ui) {
+        let st = self.status.clone();
+        ui.horizontal(|ui| {
+            let state = match st.state {
+                State::Playing => "playing",
+                State::Paused => "paused",
+                State::Stopped => "stopped",
+            };
+            ui.label(format!(
+                "{state}  ·  {} / {}",
+                if st.index >= 0 {
+                    (st.index + 1).to_string()
+                } else {
+                    "–".into()
+                },
+                self.tracks.len()
+            ));
+            ui.label(format!("{} Hz", st.sample_rate.max(0.0) as u32));
+            ui.label(truncate(&st.device, 34));
+            if st.decoding {
+                ui.label(RichText::new("decoding…").weak());
+            }
+            ui.label(format!("buffer {:.0} ms", self.player.fill_seconds() * 1000.0));
+            if st.underruns > 0 {
+                ui.label(
+                    RichText::new(format!("{} dropouts", st.underruns))
+                        .color(Color32::from_rgb(250, 190, 90)),
+                );
+            }
+            ui.separator();
+            plot::level_bar(ui, 140.0, 12.0, st.level.peak, st.level.rms);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if let Some(e) = &self.error {
+                    ui.label(RichText::new(truncate(e, 90)).color(Color32::from_rgb(255, 110, 110)));
+                } else if self.saved_at.is_some() {
+                    ui.label(RichText::new("settings stored").weak());
+                } else if !self.flash.is_empty() {
+                    ui.label(RichText::new(&self.flash).weak());
+                } else {
+                    ui.label(RichText::new("<- / ->  5 s · Space plays · Alt = fine steps · F1 help").weak());
+                }
+            });
+        });
+    }
+
+    // ------------------------------------------------------------- dialogs --
+
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        if self.show_shortcuts {
+            let mut open = true;
+            Window::new("Keyboard shortcuts")
+                .open(&mut open)
+                .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_width(430.0);
+                    for (key, what) in SHORTCUTS {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(*key).monospace().strong());
+                            ui.label(*what);
+                        });
+                    }
+                    ui.separator();
+                    ui.label(
+                        "The curve follows the mouse wheel: normal 1 Hz, Shift a sixth of an \
+                         octave, Alt 0.01 Hz.  Drag a coloured dot to move a filter.",
+                    );
+                });
+            self.show_shortcuts = open;
+        }
+
+        if self.show_about {
+            let mut open = true;
+            Window::new("About")
+                .open(&mut open)
+                .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_width(430.0);
+                    ui.label(RichText::new(format!("Notched Music Player {}", VERSION)).heading());
+                    ui.label(
+                        "Three tunable filters in series for notched music: notch filters to \
+                         remove a narrow band and bell filters to soften the rest — made for \
+                         tinnitus retraining, where the music is kept natural but one frequency \
+                         is taken out.",
+                    );
+                    ui.separator();
+                    ui.label(format!("backend: {}", Player::backend()));
+                    ui.label("Audio: cpal/ALSA · decoding: symphonia (MP3, AAC, FLAC, Ogg, WAV) · interface: egui");
+                    ui.label("Licence: Apache-2.0");
+                    if ui.button("Project page (documentation in English)").clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::same_tab(PROJECT_URL));
+                    }
+                });
+            self.show_about = open;
+        }
+
+        if let Some(browse) = &mut self.browse {
+            let mut close = false;
+            let mut add: Vec<PathBuf> = Vec::new();
+            let mut open_dir: Option<PathBuf> = None;
+            let mut all_here = false;
+            let mut path_text_changed = false;
+            Window::new("Add audio")
+            .open(&mut { true })
+            .default_size(vec2(560.0, 420.0))
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_width(540.0);
+                let mut text = browse.dir.display().to_string();
+                ui.horizontal(|ui| {
+                    ui.label("folder");
+                    let r = ui.add(TextEdit::singleline(&mut text).desired_width(400.0));
+                    if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        path_text_changed = true;
+                    }
+                    if ui.button("go").clicked() {
+                        path_text_changed = true;
+                    }
+                });
+                if path_text_changed {
+                    let p = expand_tilde(text.trim());
+                    if p.is_dir() {
+                        open_dir = Some(p);
+                    } else {
+                        open_dir = p.parent().map(|d| d.to_path_buf());
+                    }
+                }
+                let dir = browse.dir.clone();
+                if ui.button("..  parent folder").clicked() {
+                    if let Some(p) = dir.parent() {
+                        open_dir = Some(p.to_path_buf());
+                    }
+                }
+                ui.separator();
+                ScrollArea::vertical()
+                    .id_salt("browse")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if let Ok(rd) = std::fs::read_dir(&dir) {
+                            let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+                            entries.sort();
+                            for e in &entries {
+                                if e.is_dir() {
+                                    if ui
+                                        .selectable_label(false, format!("{}/", file_name(e)))
+                                        .clicked()
+                                    {
+                                        open_dir = Some(e.clone());
+                                    }
+                                } else if crate::decode::is_supported(e)
+                                    && ui
+                                        .selectable_label(false, file_name(e))
+                                        .clicked()
+                                {
+                                    add.push(e.clone());
+                                }
+                            }
+                        } else {
+                            ui.label("cannot read this folder");
+                        }
+                    });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui.button("Add all audio in this folder").clicked() {
+                        all_here = true;
+                    }
+                    if ui.button("Add selection").clicked() {
+                        close = !add.is_empty();
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("Close").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            });
+            if let Some(d) = open_dir {
+                self.settings.last_dir = d.display().to_string();
+                if let Some(b) = &mut self.browse {
+                    b.dir = d;
+                }
+            }
+            if !add.is_empty() {
+                self.add_paths(&add);
+            }
+            if all_here {
+                let dir = self.browse.as_ref().map(|b| b.dir.clone());
+                if let Some(d) = dir {
+                    self.add_paths(&[d]);
+                }
+            }
+            if close {
+                self.browse = None;
+            }
+        }
+
+        if let Some(name) = self.preset_name.clone() {
+            let mut name = name;
+            let mut save = false;
+            let mut cancel = false;
+            Window::new("Save preset")
+                .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_width(360.0);
+                    ui.label("Name of the new preset");
+                    ui.add(TextEdit::singleline(&mut name).desired_width(320.0));
+                    ui.label(RichText::new("It is written to the user preset folder and appears in the Presets menu.").weak().size(11.0));
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Save").clicked() {
+                            save = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+            if save {
+                if !name.trim().is_empty() {
+                    self.save_preset_as(name.trim());
+                }
+                self.preset_name = None;
+            } else if cancel {
+                self.preset_name = None;
+            } else {
+                self.preset_name = Some(name);
+            }
+        }
+
+        if let Some(name) = self.delete_preset.clone() {
+            let mut yes = false;
+            let mut no = false;
+            Window::new("Delete preset")
+                .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_width(360.0);
+                    ui.label(format!("Delete “{name}” from the user presets?"));
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("Delete").clicked() {
+                            yes = true;
+                        }
+                        if ui.button("Keep it").clicked() {
+                            no = true;
+                        }
+                    });
+                });
+            if yes {
+                match presets::delete_user(&name) {
+                    Ok(true) => {
+                        self.flash(&format!("deleted “{name}”"));
+                        self.preset_cache = presets::load_all();
+                    }
+                    Ok(false) => self.error = Some(format!("“{name}” is a built-in preset")),
+                    Err(e) => self.error = Some(e),
+                }
+            }
+            let _ = no;
+            self.delete_preset = None;
+        }
+
+        if let Some(dir) = self.save_list.clone() {
+            let mut text = dir;
+            let mut go = false;
+            Window::new("Save playlist")
+                .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_width(460.0);
+                    ui.label("Write the list of file names (one per line) to:");
+                    ui.add(TextEdit::singleline(&mut text).desired_width(420.0));
+                    ui.horizontal(|ui| {
+                        if ui.button("Save").clicked() {
+                            go = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.save_list = None;
+                        }
+                    });
+                });
+            if go {
+                let path = expand_tilde(text.trim());
+                let tracks = self.player.tracks().to_vec();
+                match save_playlist(&path, &tracks) {
+                    Ok(()) => self.flash(&format!("playlist written to {}", path.display())),
+                    Err(e) => self.error = Some(e),
+                }
+                self.save_list = None;
+            }
+        }
+
+        if let Some(dir) = self.load_list.clone() {
+            let mut text = dir;
+            let mut go = false;
+            Window::new("Load playlist")
+                .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_width(460.0);
+                    ui.label("Read file names from:");
+                    ui.add(TextEdit::singleline(&mut text).desired_width(420.0));
+                    ui.horizontal(|ui| {
+                        if ui.button("Load").clicked() {
+                            go = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            self.load_list = None;
+                        }
+                    });
+                });
+            if go {
+                let path = expand_tilde(text.trim());
+                let files = load_playlist(&path);
+                if files.is_empty() {
+                    self.error = Some(format!("nothing found in {}", path.display()));
+                } else {
+                    self.player.clear();
+                    self.add_paths(&files);
+                }
+                self.load_list = None;
+            }
+        }
+    }
+}
+
+const SHORTCUTS: &[(&str, &str)] = &[
+    ("Space", "play / pause"),
+    ("Esc", "stop (or close a dialog)"),
+    ("<- / ->", "5 s back / forward"),
+    ("Ctrl+<- / Ctrl+->", "previous / next track"),
+    ("Home", "back to the start of the track"),
+    ("Up / Down", "volume ±5 dB"),
+    ("Alt+Up / Alt+Down", "volume ±1 dB"),
+    ("M", "mute"),
+    ("B", "bypass all filters"),
+    ("R", "repeat: off / all / one"),
+    ("S", "shuffle"),
+    ("1 / 2 / 3", "select filter"),
+    ("Delete", "remove the selected playlist row"),
+    ("Ctrl+O", "add files"),
+    ("Ctrl+Q", "quit"),
+    ("Ctrl+Shift+O", "add the whole last folder"),
+    ("Ctrl+R", "filters back to the factory preset"),
+    ("Ctrl+Shift+S", "save the filters as a preset"),
+    ("F1", "this list"),
+];
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+fn expand_tilde(text: &str) -> PathBuf {
+    if let Some(rest) = text.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(text)
+}
+
+fn truncate(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        let mut s: String = text.chars().take(max.saturating_sub(1)).collect();
+        s.push('…');
+        s
+    }
+}
+
+fn fmt_hz(v: f64) -> String {
+    if v >= 1000.0 {
+        format!("{:.2} kHz", v / 1000.0)
+    } else {
+        format!("{:.0} Hz", v)
+    }
+}
+
+/// Seconds as `m:ss`.
+pub fn fmt_time(seconds: f64) -> String {
+    if !seconds.is_finite() || seconds <= 0.0 {
+        return "0:00".into();
+    }
+    let total = seconds.round() as i64;
+    format!("{}/{:02}", total / 60, total % 60)
+}
+
+fn header_row(row: usize, track: &Track, now: bool) -> RichText {
+    let base = row_label(row, track, now);
+    let _ = base;
+    RichText::new(format!(
+        "{:>3}  {}   {} — {}   [{}]",
+        row + 1,
+        if now { ">" } else { " " },
+        track.title,
+        track.artist.clone().unwrap_or_else(|| "—".into()),
+        fmt_time(track.duration)
+    ))
+}
+
+fn row_label(row: usize, track: &Track, now: bool) -> RichText {
+    RichText::new(format!(
+        "{:>3}  {}   {}   [{}]",
+        row + 1,
+        if now { ">" } else { " " },
+        track.title,
+        fmt_time(track.duration)
+    ))
+    .color(if now {
+        Color32::from_rgb(255, 210, 120)
+    } else {
+        Color32::from_gray(210)
+    })
+}
+
+// ------------------------------------------------------------- frame loop --
+
+impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // `poll` first: it is what asks egui for the next frame, and the
+        // screenshot mode needs frames to keep coming.
+        self.poll(ctx);
+        self.shortcuts(ctx);
+
+        // Files (or folders) dropped onto the window.
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            self.add_paths(&dropped);
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+
+        // `--shot` asks for the picture from inside the pass: the command has to
+        // leave this frame in the viewport output of the very pass that painted.
+        self.take_shot(&ctx);
+
+        egui::Panel::top("menubar").show(ui, |ui| self.menu_bar(ui));
+        egui::Panel::top("transport").show(ui, |ui| {
+            self.transport(ui);
+            ui.separator();
+        });
+        egui::Panel::bottom("status").show(ui, |ui| {
+            self.status_bar(ui);
+        });
+        egui::Panel::left("playlist")
+            .resizable(true)
+            .default_size(370.0)
+            .min_size(230.0)
+            .show(ui, |ui| self.playlist(ui));
+        egui::CentralPanel::default().show(ui, |ui| {
+            let sr = self.status.sample_rate.max(8000.0);
+            let probe = self.player.probe();
+            let selected = self.selected;
+            let bands = self.bands;
+            let mut change: Option<(usize, f64, f64)> = None;
+            let mut pick: Option<usize> = None;
+            let height = (ui.available_height() * 0.52).clamp(180.0, 460.0);
+            let width = ui.available_width().max(200.0);
+            plot::show(
+                ui,
+                vec2(width, height),
+                sr,
+                &bands,
+                if probe.enabled { Some(probe.freq) } else { None },
+                selected,
+                &mut self.drag,
+                &mut |i, f, g| change = Some((i, f, g)),
+                &mut |i| pick = Some(i),
+            );
+            if let Some((i, f, g)) = change {
+                let mut b = self.bands[i];
+                b.freq = f;
+                b.gain_db = g;
+                self.apply_band(i, b);
+            }
+            if let Some(i) = pick {
+                self.selected = i;
+            }
+            ui.separator();
+            // The filters and the probe have to stay reachable in a short
+            // window, so they live in their own scroll area.
+            ScrollArea::vertical()
+                .id_salt("filters")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    self.band_panels(ui);
+                    ui.separator();
+                    self.probe_panel(ui);
+                });
+        });
+        self.dialogs(&ctx);
+    }
+
+    fn save(&mut self, _storage: &mut dyn eframe::Storage) {
+        self.save_now();
+    }
+}
+
+// ------------------------------------------------------------------- entry --
+
+/// Save one rendered [`egui::ColorImage`] as a PNG (used by `--shot`).
+pub fn write_png(path: &Path, img: &egui::ColorImage) -> std::io::Result<()> {
+    let [w, h] = img.size;
+    let mut bytes = Vec::with_capacity(w * h * 4);
+    for p in &img.pixels {
+        let [r, g, b, a] = p.to_normalized_gamma_f32();
+        bytes.push((r * 255.0) as u8);
+        bytes.push((g * 255.0) as u8);
+        bytes.push((b * 255.0) as u8);
+        bytes.push((a * 255.0) as u8);
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let file = std::fs::File::create(path)?;
+    let mut encoder = png::Encoder::new(file, w as u32, h as u32);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder
+        .write_header()?
+        .write_image_data(&bytes)
+        .map_err(std::io::Error::other)
+}
+
+pub fn run(
+    paths: Vec<PathBuf>,
+    preset: Option<String>,
+    output: Output,
+    no_sound: bool,
+    shot: Option<PathBuf>,
+) -> ExitCode {
+    let settings = load_settings();
+    let size = [
+        settings.window[0].clamp(900.0, 4000.0),
+        settings.window[1].clamp(600.0, 2200.0),
+    ];
+    let mut builder = egui::ViewportBuilder::default()
+        .with_inner_size(size)
+        .with_min_inner_size([860.0, 580.0])
+        .with_title("Notched Music");
+    if shot.is_some() {
+        // A compositor stops painting windows that sit behind others, and then
+        // there would be no pixels to grab.  On top means we always get a frame.
+        builder = builder.with_always_on_top();
+    }
+    let options = eframe::NativeOptions {
+        viewport: builder,
+        ..Default::default()
+    };
+    let creator = Box::new(move |cc: &CreationContext| {
+        Ok(Box::new(App::new(cc, paths, preset, output, no_sound, shot)) as Box<dyn eframe::App>)
+    });
+    match eframe::run_native("Notched Music", options, creator) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("notched-music: the window could not start: {e}");
+            eprintln!("(on a machine without audio try --no-sound, without a display it cannot run)");
+            ExitCode::FAILURE
+        }
+    }
+}

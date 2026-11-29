@@ -1,0 +1,340 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Digital signal processing: filter design, the section chain, and the band
+//! model that the user actually edits.
+//!
+//! The user-facing model is deliberately small: three bands in series, each band
+//! either a notch or a bell, each band one to four cascaded biquads ("order").
+//! Everything else in this module exists to keep that model honest — a band that
+//! cannot be designed must not be accepted, and what the plot shows must be what
+//! you hear.
+
+pub mod biquad;
+pub mod chain;
+pub mod pump;
+pub mod resample;
+
+use serde::{Deserialize, Serialize};
+
+pub use biquad::{Coefs, FilterError, FilterKind};
+pub use chain::{Chain, MAX_CHANNELS, MAX_SECTIONS, Meter, FADE_SEC};
+pub use resample::{Resampler, ResampleError};
+
+/// Number of filter bands, always in series.
+pub const N_BANDS: usize = 3;
+/// Biquads per band (`order`).
+pub const MAX_ORDER: u32 = 4;
+/// Default crossfade length for live changes, in milliseconds.
+pub const DEFAULT_FADE_MS: f64 = 6.0;
+
+/// Errors of the band model.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum EqError {
+    #[error(transparent)]
+    Filter(#[from] FilterError),
+    #[error("order must be 1..{MAX_ORDER}, got {0}")]
+    BadOrder(u32),
+    #[error("band index {0} out of range (0..{N_BANDS})")]
+    BadIndex(usize),
+}
+
+/// One user-visible filter.
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Band {
+    #[serde(default)]
+    pub kind: FilterKind,
+    #[serde(default = "default_freq")]
+    pub freq: f64,
+    #[serde(default = "default_q")]
+    pub q: f64,
+    #[serde(default)]
+    pub gain_db: f64,
+    #[serde(default = "default_order")]
+    pub order: u32,
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
+}
+
+fn default_freq() -> f64 {
+    4000.0
+}
+fn default_q() -> f64 {
+    8.0
+}
+fn default_order() -> u32 {
+    1
+}
+fn default_enabled() -> bool {
+    true
+}
+
+impl Default for Band {
+    fn default() -> Self {
+        Band {
+            kind: FilterKind::Notch,
+            freq: 4000.0,
+            q: 8.0,
+            gain_db: 0.0,
+            order: 1,
+            enabled: true,
+        }
+    }
+}
+
+impl Band {
+    /// A band that does nothing (used for the unused slots of a preset).
+    pub fn off() -> Self {
+        Band {
+            enabled: false,
+            ..Band::default()
+        }
+    }
+
+    /// Check the parameters themselves (not the sample-rate dependent part).
+    pub fn validate(&self) -> Result<(), EqError> {
+        if !self.freq.is_finite() || self.freq <= 0.0 {
+            return Err(EqError::Filter(FilterError::BadFrequency {
+                freq: self.freq,
+                min: 0.0,
+                max: f64::INFINITY,
+                fs: 0.0,
+            }));
+        }
+        if !(1..=MAX_ORDER).contains(&self.order) {
+            return Err(EqError::BadOrder(self.order));
+        }
+        if !(biquad::MIN_Q <= self.q && self.q <= biquad::MAX_Q) {
+            return Err(EqError::Filter(FilterError::BadQ(self.q)));
+        }
+        if !(biquad::MIN_GAIN_DB <= self.gain_db && self.gain_db <= biquad::MAX_GAIN_DB) {
+            return Err(EqError::Filter(FilterError::BadGain(self.gain_db)));
+        }
+        Ok(())
+    }
+
+    /// The `order` biquads of this band, designed at `fs`.
+    pub fn coefs(&self, fs: f64) -> Result<Vec<Coefs>, EqError> {
+        let c = biquad::design(self.kind, self.freq, fs, self.q, self.gain_db)?;
+        Ok(vec![c; self.order.max(1) as usize])
+    }
+
+    /// Level of the half-gain point for the bandwidth read-out.
+    pub fn level_db(&self) -> f64 {
+        match self.kind {
+            FilterKind::Notch => biquad::NOTCH_LEVEL_DB,
+            FilterKind::Bell => self.gain_db / 2.0,
+        }
+    }
+
+    /// `(lower, upper)` crossing frequencies of the half-gain point.
+    pub fn crossings(&self, fs: f64) -> Option<(f64, f64)> {
+        let coefs = self.coefs(fs).ok()?;
+        biquad::crossings_db(&coefs, fs, self.level_db(), self.freq, 10.0, fs / 2.0)
+    }
+
+    /// Response of this band alone in dB (0 dB when disabled).
+    pub fn response_db(&self, freq: f64, fs: f64) -> f64 {
+        if !self.enabled {
+            return 0.0;
+        }
+        match self.coefs(fs) {
+            Ok(coefs) => biquad::cascade_response_db(&coefs, freq, fs),
+            Err(_) => 0.0,
+        }
+    }
+
+    /// Bandwidth in Hz (`f0 / Q`).
+    pub fn bandwidth_hz(&self) -> f64 {
+        biquad::bandwidth_hz(self.freq, self.q)
+    }
+
+    /// Bandwidth expressed in octaves, handy for "about half an octave".
+    pub fn bandwidth_octaves(&self) -> f64 {
+        match self.crossings(48000.0) {
+            Some((lo, hi)) => (hi / lo).log2(),
+            None => (self.bandwidth_hz() / self.freq).log2(),
+        }
+    }
+}
+
+/// The three bands plus the section chain that renders them.
+pub struct EqEngine {
+    bands: [Band; N_BANDS],
+    chain: Chain,
+    sr: f64,
+    bypass: bool,
+    fade_ms: f64,
+}
+
+impl EqEngine {
+    pub fn new(sample_rate: f64, channels: usize) -> Self {
+        let sr = if sample_rate > 0.0 { sample_rate } else { 44100.0 };
+        let mut eng = EqEngine {
+            bands: [Band::default(), Band::off(), Band::off()],
+            chain: Chain::new(channels),
+            sr,
+            bypass: false,
+            fade_ms: DEFAULT_FADE_MS,
+        };
+        eng.fit_bands();
+        eng.apply_all(0);
+        eng
+    }
+
+    pub fn sample_rate(&self) -> f64 {
+        self.sr
+    }
+
+    /// Highest filter frequency that still makes sense at the current rate.
+    pub fn freq_limit(&self) -> f64 {
+        (22050.0f64).min(self.sr / 2.0 * 0.98)
+    }
+
+    /// Change the sample rate: clamp band frequencies into the new range and
+    /// re-design immediately (filter states are dropped, this is a device
+    /// change, not a knob move).
+    pub fn set_sample_rate(&mut self, sample_rate: f64) {
+        if sample_rate <= 0.0 || (sample_rate - self.sr).abs() < 1e-9 {
+            return;
+        }
+        self.sr = sample_rate;
+        self.fit_bands();
+        self.chain.reset();
+        self.apply_all(0);
+    }
+
+    /// Keep every band inside what the current rate can represent, otherwise a
+    /// low output rate (8 kHz) would already fail on the default band: 4000 Hz
+    /// is Nyquist there and puts the poles on the unit circle.
+    fn fit_bands(&mut self) {
+        let limit = self.freq_limit();
+        for b in &mut self.bands {
+            if b.freq > limit {
+                b.freq = limit;
+            }
+            if b.freq < 10.0 {
+                b.freq = 10.0;
+            }
+        }
+    }
+
+    pub fn band(&self, index: usize) -> Result<Band, EqError> {
+        self.bands.get(index).copied().ok_or(EqError::BadIndex(index))
+    }
+
+    pub fn bands(&self) -> [Band; N_BANDS] {
+        self.bands
+    }
+
+    pub fn fade_ms(&self) -> f64 {
+        self.fade_ms
+    }
+
+    pub fn set_fade_ms(&mut self, ms: f64) {
+        self.fade_ms = ms.max(0.0);
+    }
+
+    fn fade_frames(&self, ms: f64) -> i64 {
+        chain::fade_frames(self.sr, ms / 1000.0)
+    }
+
+    /// Replace one band.  The parameters are validated and designed *before*
+    /// they are stored, so a rejected change leaves both the definition and the
+    /// sound untouched — the GUI and the audio never disagree.
+    pub fn set_band(&mut self, index: usize, band: &Band) -> Result<(), EqError> {
+        if index >= N_BANDS {
+            return Err(EqError::BadIndex(index));
+        }
+        band.validate()?;
+        let coefs = band.coefs(self.sr)?;
+        drop(coefs);
+        self.bands[index] = *band;
+        self.apply(index, self.fade_frames(self.fade_ms));
+        Ok(())
+    }
+
+    /// Nudge one band through a closure (used by dragging and the keyboard).
+    pub fn update<F: FnOnce(&mut Band)>(
+        &mut self,
+        index: usize,
+        f: F,
+    ) -> Result<(), EqError> {
+        let mut b = self.band(index)?;
+        f(&mut b);
+        self.set_band(index, &b)
+    }
+
+    /// Push the definition of one band into the chain.
+    fn apply(&mut self, index: usize, fade: i64) {
+        let band = self.bands[index];
+        let base = index * MAX_ORDER as usize;
+        let mut coefs: Vec<Coefs> = Vec::with_capacity(MAX_ORDER as usize);
+        if band.enabled && !self.bypass {
+            coefs = band.coefs(self.sr).unwrap_or_default();
+        }
+        for k in 0..MAX_ORDER as usize {
+            let c = coefs.get(k).copied().unwrap_or(Coefs::IDENTITY);
+            self.chain.set_section(base + k, c, fade);
+        }
+    }
+
+    fn apply_all(&mut self, fade: i64) {
+        for i in 0..N_BANDS {
+            self.apply(i, fade);
+        }
+    }
+
+    pub fn bypass(&self) -> bool {
+        self.bypass
+    }
+
+    /// Crossfade all filters to bypass; the band definitions stay as they are.
+    pub fn set_bypass(&mut self, on: bool) -> bool {
+        if on == self.bypass {
+            return on;
+        }
+        self.bypass = on;
+        let fade = self.fade_frames(self.fade_ms);
+        for i in 0..N_BANDS {
+            self.apply(i, fade);
+        }
+        self.bypass
+    }
+
+    pub fn is_bypassed(&self) -> bool {
+        self.bypass
+    }
+
+    /// Filter `frames` frames of interleaved float audio in place.
+    pub fn process(&mut self, buf: &mut [f32], frames: usize) {
+        self.chain.process(buf, frames);
+    }
+
+    /// Drop all filter states (e.g. after a seek or a track change).
+    pub fn reset(&mut self) {
+        self.chain.reset();
+    }
+
+    /// Total response of the active bands in dB at `freq`.
+    pub fn response_db(&self, freq: f64) -> f64 {
+        if self.bypass {
+            return 0.0;
+        }
+        let mut sum = 0.0;
+        for b in &self.bands {
+            sum += b.response_db(freq, self.sr);
+        }
+        sum
+    }
+
+    pub fn chain_channels(&self) -> usize {
+        self.chain.channels()
+    }
+
+    pub fn take_meter(&mut self) -> Meter {
+        self.chain.take_meter()
+    }
+
+    pub fn is_fading(&self) -> bool {
+        self.chain.is_fading()
+    }
+}

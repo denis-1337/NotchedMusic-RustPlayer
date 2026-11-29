@@ -1,0 +1,54 @@
+[package]
+name = "notchedmusic"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+description = "MP3 player with three live notch/bell filters for notched music (tinnitus retraining)"
+repository = "https://github.com/denis-1337/NotchedMusic-RustPlayer"
+readme = "README.md"
+
+[[bin]]
+name = "notched-music"
+path = "src/main.rs"
+
+[lib]
+name = "notchedmusic"
+path = "src/lib.rs"
+
+[dependencies]
+egui = "0.37"
+eframe = { version = "0.37", default-features = false, features = [
+    "glow",
+    "wayland",
+    "x11",
+    "default_fonts",
+] }
+cpal = "0.18"
+symphonia = { version = "0.6", default-features = false, features = [
+    "mp3",
+    "aac",
+    "flac",
+    "ogg",
+    "vorbis",
+    "wav",
+    "pcm",
+    "adpcm",
+    "id3v1",
+    "id3v2",
+] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+directories = "6"
+thiserror = "2"
+libc = "0.2"
+png = "0.17"
+
+[dev-dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "unwind"
