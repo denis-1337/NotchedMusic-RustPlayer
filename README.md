@@ -210,7 +210,3 @@ aside instead of failing.
 Apache License 2.0 — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
 Documentation: [docs/USAGE.md](docs/USAGE.md) (operating detail) and
 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) (design, building, packaging).
-
-A previous implementation of the same idea in Python/Qt lives at
-[denis-1337/NotchedMusic-LinuxPlayer](https://github.com/denis-1337/NotchedMusic-LinuxPlayer);
-this one replaces it.
