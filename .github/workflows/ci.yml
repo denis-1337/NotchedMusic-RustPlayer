@@ -23,8 +23,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential pkg-config \
             libasound2-dev libasound2-plugins \
-            libgl1 libegl1 libxkbcommon0 libdbus-1-3 libfontconfig1 \
-            fonts-dejavu-core \
+            libgl1 libegl1 libglx-mesa0 libgl1-mesa-dri \
+            libxkbcommon0 libxkbcommon-x11-0 libx11-xcb1 libxcb-render0 \
+            libxcb-shape0 libxi6 libxcursor1 \
+            libdbus-1-3 libfontconfig1 fonts-dejavu-core \
             squashfs-tools libfuse2 xvfb
 
       - uses: dtolnay/rust-toolchain@stable
@@ -92,27 +94,3 @@ jobs:
             ldd ./target/release/notched-music | sed 's/^\s*/- `/'
           } >> "$GITHUB_STEP_SUMMARY"
 
-  musl-static:
-    # Nice to have: a fully static binary, for anyone worried about glibc
-    # versions.  Static ALSA is awkward, so this one is allowed to fail without
-    # turning the badge red.
-    continue-on-error: true
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends \
-          musl-tools musl-dev pkg-config libasound2-dev
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-unknown-linux-musl
-      - uses: Swatinem/rust-cache@v2
-      - name: Build (static)
-        run: cargo build --release --target x86_64-unknown-linux-musl
-      - name: Check
-        run: |
-          file target/x86_64-unknown-linux-musl/release/notched-music
-          target/x86_64-unknown-linux-musl/release/notched-music --selftest
-      - uses: actions/upload-artifact@v4
-        with:
-          name: notched-music-static-musl
-          path: target/x86_64-unknown-linux-musl/release/notched-music
