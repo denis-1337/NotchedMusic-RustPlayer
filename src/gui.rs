@@ -1870,7 +1870,11 @@ impl App {
                 .show(ui, |ui| self.playlist(ui));
             left_edge = resp.response.rect.max.x;
         }
-        let central_w = (win_w - left_edge).max(200.0);
+        // The central panel carries 8 px of frame margin on each side and the
+        // scroll area inside it keeps room for its scrollbar.  Both have to come
+        // off the width, otherwise their frames are laid out wider than the
+        // window and their right edge — including the text in it — is cut away.
+        let central_w = (win_w - left_edge - 16.0).max(200.0);
         egui::CentralPanel::default().show(ui, |ui| {
             ui.set_max_width(central_w);
             let sr = self.status.sample_rate.max(8000.0);
@@ -1880,7 +1884,7 @@ impl App {
             let mut change: Option<(usize, f64, f64)> = None;
             let mut pick: Option<usize> = None;
             let height = (ui.available_height() * 0.5).clamp(90.0, 460.0);
-            let width = (central_w - 24.0).max(200.0);
+            let width = (central_w - 8.0).max(200.0);
             plot::show(
                 ui,
                 vec2(width, height),
@@ -1912,9 +1916,9 @@ impl App {
                 .id_salt("filters")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    // Minus the scrollbar and the frame margins, or the frames of
-                    // the filter panels stick out over the right window edge.
-                    self.band_panels(ui, central_w - 36.0);
+                    // Minus the scrollbar, so the narrow/wide decision is made
+                    // against the width the columns really get.
+                    self.band_panels(ui, central_w - 14.0);
                     ui.separator();
                     self.probe_panel(ui);
                 });
