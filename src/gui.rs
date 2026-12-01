@@ -288,6 +288,13 @@ impl App {
                     .into_iter()
                     .find(|p| p.preset.name.eq_ignore_ascii_case(name))
                     .map(|p| p.preset)
+                    // The built-in filter is not a file, so ask for it by name and
+                    // it arrives — without this a fresh install silently falls back
+                    // to whatever the stored state was.
+                    .or_else(|| {
+                        let factory = Preset::factory();
+                        factory.name.eq_ignore_ascii_case(name).then_some(factory)
+                    })
             })
             .or_else(presets::load_last_settings)
             .unwrap_or_else(Preset::factory);
@@ -1381,11 +1388,17 @@ playlist and curve to move it, and pull the window's edge to resize.",
         }
     }
 
-    fn probe_panel(&mut self, ui: &mut Ui) {
+    fn probe_panel(&mut self, ui: &mut Ui, width: f32) {
         let mut probe = self.player.probe();
         let before = probe;
         let mut copy_to_filter = false;
-        let tight = ui.available_width() < 640.0;
+        // Width handed in, not asked for: a group frame adds its own margin on
+        // top of whatever its content wants, and a slider stretches to the range
+        // it is given — inside a scroll area that does not shrink horizontally
+        // that makes the frame wider than the window and its background hangs
+        // past the right edge.
+        let tight = width < 640.0;
+        ui.set_max_width(width);
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(if tight {
@@ -1423,9 +1436,16 @@ playlist and curve to move it, and pull the window's edge to resize.",
                     "up to {:.0} Hz at this output rate: higher than that, the sound card would turn the tone into a different one",
                     limit
                 ));
+                // Sliders take `spacing.slider_width` when they are not asked for
+                // a size, so that is the number to set: the row has to stay
+                // inside the panel.
                 if !tight {
-                    ui.add(egui::Slider::new(&mut probe.freq, 20.0..=limit).logarithmic(true));
+                    ui.spacing_mut().slider_width = (width * 0.34).clamp(120.0, 360.0);
+                    ui.add(
+                        egui::Slider::new(&mut probe.freq, 20.0..=limit).logarithmic(true),
+                    );
                 }
+                ui.spacing_mut().slider_width = (width * 0.30).clamp(90.0, 260.0);
                 ui.add(
                     egui::Slider::new(&mut probe.level_db, -60.0..=0.0)
                         .text("level")
@@ -2060,10 +2080,10 @@ impl App {
                 .show(ui, |ui| self.playlist(ui));
             left_edge = resp.response.rect.max.x;
         }
-        // The central panel carries 8 px of frame margin on each side and the
-        // scroll area inside it keeps room for its scrollbar.  Both have to come
-        // off the width, otherwise their frames are laid out wider than the
-        // window and their right edge — including the text in it — is cut away.
+        // The central panel carries 8 px of frame margin on each side.  Both
+        // have to come off the width, otherwise their frames are laid out wider
+        // than the window and their right edge — including the text in it — is
+        // cut away.
         let central_w = (win_w - left_edge - 16.0).max(200.0);
         egui::CentralPanel::default().show(ui, |ui| {
             ui.set_max_width(central_w);
@@ -2102,21 +2122,22 @@ impl App {
             ui.separator();
             // The filters and the probe have to stay reachable in a short
             // window, so they live in their own scroll area.
+            // Minus the scrollbar, so the narrow/wide decision is made against
+            // the width the columns really get, and that number is what the
+            // panels and sliders inside are sized from.  They have to be sized
+            // from a number and not from `available_width()`: an area that does
+            // not shrink horizontally becomes as wide as its widest row, and a
+            // group frame adds its own margin on top of what its content wants,
+            // so a slider that stretches to the range it is given pushes the
+            // frame — and with it the group background — past the right edge.
+            let inner_w = central_w - 14.0;
             ScrollArea::vertical()
                 .id_salt("filters")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    // Minus the scrollbar, so the narrow/wide decision is made
-                    // against the width the columns really get.  The same number
-                    // is the hard cap of everything inside: a scroll area that
-                    // does not shrink horizontally takes the width of its
-                    // content, and one over-wide row would push the whole panel
-                    // out of the window.
-                    let inner_w = central_w - 14.0;
-                    ui.set_max_width(inner_w);
                     self.band_panels(ui, inner_w);
                     ui.separator();
-                    self.probe_panel(ui);
+                    self.probe_panel(ui, inner_w);
                 });
         });
         self.dialogs(&ctx);

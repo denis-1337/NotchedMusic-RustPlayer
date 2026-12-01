@@ -159,15 +159,26 @@ Things that are not obvious:
   (treble up/down)" made every panel wider than a 520 px window and pushed the whole filter group over
   the window edge; the entries now use the short kind names and put the explanation in
   `on_hover_text`.
-* A `ScrollArea` that scrolls in one axis cannot be width-capped with `auto_shrink([false, false])`:
-  `containers/scroll_area.rs` uses `inner_size.max(content_size)` for the non-scrolling axis, so
-  `ui.set_max_width(…)` does nothing there.  If a group sticks out of the window the *content* has to
-  get narrower — which is why `tests/test_layout.rs` measures every painted shape against the screen
-  rectangle instead of trusting the layout code.
+* Widths in egui are **requests, not limits**, and two things follow.  `Ui::set_max_width(…)` only
+  sets the placer's wrapping width — `max_rect`, `available_width()` and
+  `available_rect_before_wrap()` stay as they were, so it does not shrink a `ScrollArea` or a
+  `Frame`.  And `containers/scroll_area.rs` sizes the non-scrolling axis with
+  `inner_size[d].max(content_size[d])`, so a `ScrollArea::vertical()` always becomes as wide as its
+  widest row and `ScrollArea::max_width(…)` is overruled by that content.  The only thing that helps
+  is narrower content: a `Frame::group` adds its inner margin on top of what its content wants, and a
+  `Slider` takes `spacing.slider_width` when it is not given a size, so `probe_panel` now receives the
+  panel width and derives both slider widths from it.
 * `Ui::columns(n, …)` divides its own `available_width()` — a width handed in by the caller is
   ignored.  `filters_per_row()`/`filters_narrow()` decide the column count (6 above 3·410 px, else 3,
   2 in the compact mode), each column is capped with
   `column.set_max_width(column.available_width())`, and the scroll area is handed `central_w - 14.0`.
+* Because of all that, a container's plain **background** rectangle can still hang a few pixels past
+  the window edge while everything inside it is fine: the background is painted over the container's
+  full extent and egui clips it at the window, so nothing is lost.  `tests/test_layout.rs` therefore
+  separates the two — text and widgets with a border must stay inside (measured worst: 0.0 px of text,
+  0.5 px of separator stroke, which is half of a full-width separator's own stroke), a plain background
+  gets a tolerance (worst measured 9.2 px at 520 × 400 in the widest state, the compiled factory
+  preset with its long shape names; the test allows 24 px so a real regression still fails).
 
 *cpal 0.18.* `SampleRate` is a plain `u32`; there is no `BuildError`/`OpenError` split any more, all
 errors are `cpal::Error`.  Rate selection has to go through `SupportedStreamConfigRange::contains_rate`
