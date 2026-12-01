@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Frequency-response plot: three filter curves, the sum of them, and handles
+//! Frequency-response plot: six filter curves, the sum of them, and handles
 //! you can drag with the mouse.
 //!
 //! The horizontal axis is logarithmic (20 Hz … 20 kHz, or Nyquist when the
@@ -9,7 +9,8 @@ use egui::{
     Align2, Color32, FontId, Pos2, Rangef, Rect, Response, Sense, Stroke, Ui, Vec2, pos2, vec2,
 };
 
-use crate::dsp::{Band, FilterKind, N_BANDS};
+use crate::dsp::biquad::{self, Coefs};
+use crate::dsp::{Band, N_BANDS};
 
 /// Left edge of the frequency axis.
 pub const F_MIN: f64 = 20.0;
@@ -22,11 +23,23 @@ pub const DB_MAX: f64 = 24.0;
 
 /// Curve colours, index = filter number.
 pub fn band_color(index: usize) -> Color32 {
-    match index {
-        0 => Color32::from_rgb(90, 170, 250),
-        1 => Color32::from_rgb(120, 220, 140),
-        _ => Color32::from_rgb(240, 170, 90),
-    }
+    const PALETTE: [(u8, u8, u8); N_BANDS] = [
+        (90, 170, 250),
+        (120, 220, 140),
+        (240, 170, 90),
+        (250, 120, 140),
+        (170, 140, 250),
+        (110, 220, 220),
+    ];
+    let (r, g, b) = PALETTE[index % PALETTE.len()];
+    Color32::from_rgb(r, g, b)
+}
+
+/// Coefficients of a band at this rate, designed **once** per frame.  The curve
+/// loop would otherwise design (and allocate) a filter for every pixel of every
+/// band, which is what makes a big window crawl.
+fn prepared(band: &Band, sample_rate: f64) -> Vec<Coefs> {
+    band.coefs(sample_rate).unwrap_or_else(|_| vec![Coefs::IDENTITY])
 }
 
 fn f_max_for(sample_rate: f64) -> f64 {
@@ -166,6 +179,7 @@ pub fn show(
     // Curves: one point per device-independent pixel, in dB steps (that is where
     // a deep notch moves fastest).
     let steps = (w.max(200.0) as usize).clamp(400, 4000);
+    let curves: Vec<Vec<Coefs>> = bands.iter().map(|b| prepared(b, sample_rate)).collect();
     for (i, band) in bands.iter().enumerate() {
         if !band.enabled {
             continue;
@@ -175,7 +189,7 @@ pub fn show(
         for s in 0..steps {
             let x = s as f32 / (steps - 1) as f32 * w;
             let f = freq_of_x(x, w, sample_rate);
-            let db = band.response_db(f, sample_rate);
+            let db = biquad::cascade_response_db(&curves[i], f, sample_rate);
             points.push(pos2(rect.left() + x, rect.top() + y_of(db, h)));
         }
         painter.line(points, egui::epaint::PathStroke::new(1.6, color));
@@ -187,9 +201,9 @@ pub fn show(
         let x = s as f32 / (steps - 1) as f32 * w;
         let f = freq_of_x(x, w, sample_rate);
         let mut db = 0.0;
-        for band in bands.iter() {
+        for (i, band) in bands.iter().enumerate() {
             if band.enabled {
-                db += band.response_db(f, sample_rate);
+                db += biquad::cascade_response_db(&curves[i], f, sample_rate);
             }
         }
         combined.push(pos2(rect.left() + x, rect.top() + y_of(db, h)));
@@ -225,7 +239,7 @@ pub fn show(
         }
         let c = pos2(
             rect.left() + x_of(band.freq, w, sample_rate),
-            rect.top() + y_of(band.level_db(), h),
+            rect.top() + y_of(band.handle_db(), h),
         );
         let r = if i == selected { 7.0 } else { 5.0 };
         painter.circle_filled(c, r + 1.5, Color32::from_black_alpha(140));
@@ -244,7 +258,7 @@ pub fn show(
         if p.is_finite() {
             let f = freq_of_x(p.x - rect.left(), w, sample_rate);
             let db = db_of_y(p.y - rect.top(), h);
-            let gain = if bands[i].kind == FilterKind::Bell {
+            let gain = if bands[i].kind.uses_gain() {
                 db.clamp(-48.0, 48.0)
             } else {
                 bands[i].gain_db
@@ -268,9 +282,9 @@ pub fn show(
         if p.is_finite() {
             let f = freq_of_x(p.x - rect.left(), w, sample_rate);
             let mut db = 0.0;
-            for band in bands.iter() {
+            for (i, band) in bands.iter().enumerate() {
                 if band.enabled {
-                    db += band.response_db(f, sample_rate);
+                    db += biquad::cascade_response_db(&curves[i], f, sample_rate);
                 }
             }
             response
@@ -301,7 +315,7 @@ fn nearest(
         }
         let c = pos2(
             rect.left() + x_of(band.freq, w, sample_rate),
-            rect.top() + y_of(band.level_db(), h),
+            rect.top() + y_of(band.handle_db(), h),
         );
         let d = (p - c).length();
         if d <= tol && best.map(|(bd, _)| d < bd).unwrap_or(true) {

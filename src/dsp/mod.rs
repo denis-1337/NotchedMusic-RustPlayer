@@ -2,11 +2,11 @@
 //! Digital signal processing: filter design, the section chain, and the band
 //! model that the user actually edits.
 //!
-//! The user-facing model is deliberately small: three bands in series, each band
-//! either a notch or a bell, each band one to four cascaded biquads ("order").
-//! Everything else in this module exists to keep that model honest — a band that
-//! cannot be designed must not be accepted, and what the plot shows must be what
-//! you hear.
+//! The user-facing model is deliberately small: six bands in series, each band
+//! one of six shapes (notch, bell, low/high shelf, low/high cut), each band one
+//! to four cascaded biquads ("order").  Everything else in this module exists to
+//! keep that model honest — a band that cannot be designed must not be accepted,
+//! and what the plot shows must be what you hear.
 
 pub mod biquad;
 pub mod chain;
@@ -20,7 +20,7 @@ pub use chain::{Chain, FADE_SEC, MAX_CHANNELS, MAX_SECTIONS, Meter};
 pub use resample::{ResampleError, Resampler};
 
 /// Number of filter bands, always in series.
-pub const N_BANDS: usize = 3;
+pub const N_BANDS: usize = 6;
 /// Biquads per band (`order`).
 pub const MAX_ORDER: u32 = 4;
 /// Default crossfade length for live changes, in milliseconds.
@@ -121,8 +121,25 @@ impl Band {
     pub fn level_db(&self) -> f64 {
         match self.kind {
             FilterKind::Notch => biquad::NOTCH_LEVEL_DB,
-            FilterKind::Bell => self.gain_db / 2.0,
+            FilterKind::LowCut | FilterKind::HighCut => biquad::NOTCH_LEVEL_DB,
+            FilterKind::Bell | FilterKind::LowShelf | FilterKind::HighShelf => self.gain_db / 2.0,
         }
+    }
+
+    /// Where the handle sits in the plot: shelves and bells sit on half the
+    /// gain, a cut sits on its corner (0 dB) because that is the point the
+    /// frequency knob moves.
+    pub fn handle_db(&self) -> f64 {
+        if self.kind.is_cut() {
+            0.0
+        } else {
+            self.level_db()
+        }
+    }
+
+    /// Does moving the gain knob do anything here?
+    pub fn uses_gain(&self) -> bool {
+        self.kind.uses_gain()
     }
 
     /// `(lower, upper)` crossing frequencies of the half-gain point.
@@ -173,7 +190,14 @@ impl EqEngine {
             44100.0
         };
         let mut eng = EqEngine {
-            bands: [Band::default(), Band::off(), Band::off()],
+            bands: [
+                Band::default(),
+                Band::off(),
+                Band::off(),
+                Band::off(),
+                Band::off(),
+                Band::off(),
+            ],
             chain: Chain::new(channels),
             sr,
             bypass: false,
@@ -327,6 +351,33 @@ impl EqEngine {
             sum += b.response_db(freq, self.sr);
         }
         sum
+    }
+
+    /// Highest boost the active bands produce anywhere in the audio band, in dB
+    /// (0 when nothing is lifted).  Shelves and resonant cuts stack up far past
+    /// 0 dB, and that is what drives the soft clipper into grinding, so the GUI
+    /// warns with this number.
+    pub fn peak_boost_db(&self) -> f64 {
+        if self.bypass {
+            return 0.0;
+        }
+        let mut all: Vec<Coefs> = Vec::new();
+        for b in &self.bands {
+            if b.enabled {
+                all.extend(b.coefs(self.sr).unwrap_or_default());
+            }
+        }
+        if all.is_empty() {
+            return 0.0;
+        }
+        let top = (20000.0f64).min(self.sr / 2.0 * 0.99);
+        let steps = 160usize;
+        let mut peak = f64::NEG_INFINITY;
+        for i in 0..=steps {
+            let f = 10.0f64 * (top / 10.0).powf(i as f64 / steps as f64);
+            peak = peak.max(biquad::cascade_response_db(&all, f, self.sr));
+        }
+        peak.max(0.0)
     }
 
     pub fn chain_channels(&self) -> usize {

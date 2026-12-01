@@ -8,25 +8,27 @@
 ┌ File Playback Filters Presets Audio ? ─────────────────────────────────────┐
 │ |< prev   > play   [] stop   next >|   ──────── 0:00 ────  +0.0 dB  mute   │
 ├ playlists ───────────┬──────────────────────────────────────────────────── ┤
-│ Add… Remove Up Down  │   response curve (drag the coloured handle)        │
-│  1  Track title      │                                                    │
+│ Add… Remove Up Down  │   response curve (drag the coloured handles)       │
+│  1  Track title      │                              ┆ probe tone         │
 │  2  …                ├──────────────────────────────────────────────────── ┤
-│                      │  Filter 1      Filter 2      Filter 3              │
+│                      │ Filter 1  Filter 2  Filter 3  Filter 4  F5   F6    │
 │                      ├──────────────────────────────────────────────────── ┤
-│                      │  Probe tone …                       Copy to filter  │
+│                      │ Probe tone …  − octave + octave       Copy to filter│
 ├──────────────────────┴──────────────────────────────────────────────────── ┤
-│ stopped · 3/10  48000 Hz  Built-in Audio  buffer 230 ms   ▁▂▃  level       │
+│ stopped · 3/10 48000 Hz Built-in Audio buffer 1952 ms period 20 ms  ▁▂▃   │
 └────────────────────────────────────────────────────────────────────────────┘
 ```
 
-Everything fits in one window; the filter row scrolls if the window is short, and the playlist panel
-can be widened by dragging its border.
+Everything fits in one window; the filter area scrolls if the window is short (six panels need more
+room than three did), and the playlist panel can be widened by dragging its border.
 
 The `View` menu offers `Playlist` (`Ctrl+P`) and `Sliders in the filters`.  The window is designed
 down to **520 × 400**: under 720 px the transport becomes two rows and the volume a number you can
-type, under 760 px the status line does the same, and when a filter panel gets narrower than about
-185 px its sliders turn into drag values.  `--size 800x600` starts the program at a chosen size, and
-CI renders 900 × 620 and 520 × 400 so the small layout stays checked.
+type, under 760 px the status line does the same, and when a filter panel would get narrower than
+about 185 px the filters switch to two columns with drag values instead of sliders.  With room to
+spare the six panels sit in one row; in a normal window they use three columns and two rows.
+`--size 800x600` starts the program at a chosen size, and the layout test renders 520 × 400,
+700 × 500, 900 × 620 and 1400 × 900 and complains if anything is painted past the window edge.
 
 ## Playing
 
@@ -46,51 +48,86 @@ CI renders 900 × 620 and 520 × 400 so the small layout stays checked.
 * Track titles, artists and lengths come from the file tags as soon as the file has been looked at,
   which happens in the background right after you add it.
 
-## The three filters
+## The six filters
 
-Filters are wired in series: the output of filter 1 feeds filter 2, that feeds filter 3.  Each filter
-has its own panel and its own colour in the curve (blue, green, orange).
+Filters are wired in series: filter 1 feeds filter 2, that feeds filter 3, and so on to filter 6.
+Each has its own panel and its own colour in the curve (blue, green, orange, red, violet, cyan).
+Everything you do is audible immediately, in all six at once.
+
+| Kind | What it does |
+|---|---|
+| **Notch** | removes one narrow band, leaves everything else alone |
+| **Bell** | boosts or cuts a band centred on f0 |
+| **Low shelf** | turns the bass up or down below f0, flat above |
+| **High shelf** | turns the treble up or down above f0, flat below |
+| **Low cut** | rolls off everything *under* f0 (rumble, the fundamental of a hum) |
+| **High cut** | rolls off everything *over* f0 (hiss, harsh top end) |
+
+The last two are named after what you hear, not after the circuit: a "low cut" is electrically a
+high-pass.  A shelf really is a shelf — the half-way point of the boost/cut sits exactly on f0, at
+every sample rate, which is checked for rates from 8 kHz to 192 kHz.
 
 | Control | What it does |
 |---|---|
-| **Kind** | `Notch (cut out a tone)` or `Bell (soften or boost a band)` |
+| **Kind** | the six shapes above; the panel below the controls says what the current one is for |
+| **freq** | Drag the number for 1 Hz steps, hold **Alt** for 0.01 Hz steps, or click and type it exactly.  The slider under it is the logarithmic overview.  **÷2** and **×2** move it one octave at a time. |
 | **freq** | Drag the number for 1 Hz steps, hold **Alt** for 0.01 Hz steps, or click it and type the value exactly.  The slider under it is the logarithmic overview. |
-| **Q** | Width.  High Q = narrow.  Measured for a notch at 4 kHz: `Q 1` → 2505…6256 Hz, `Q 2.8` → 3370…4734 Hz (about half an octave), `Q 8` → 3767…4246 Hz.  The panel prints the width under the value. |
-| **order** | 1…4: the same filter several times in a row.  A notch gets much deeper and a little wider (at 2 kHz/Q 1: 1239…3210 Hz for order 1, 751…5177 Hz for order 4); a bell multiplies its gain (order 2 of a −6 dB bell gives −12 dB). |
-| **gain** | Bell only, −48…+48 dB.  Greyed out for a notch (a notch always cuts). |
+| **Q** | Width.  High Q = narrow.  Measured for a notch at 4 kHz: `Q 1` → 2505…6256 Hz, `Q 2.8` → 3370…4734 Hz (about half an octave), `Q 8` → 3767…4246 Hz.  The panel prints the width under the value.  For the four other shapes Q is the *slope*: `0.707` is the smooth textbook curve, higher Q makes the transition steeper and adds a little ringing. |
+| **order** | 1…4: the same filter several times in a row.  A notch gets much deeper and a little wider (at 2 kHz/Q 1: 1239…3210 Hz for order 1, 751…5177 Hz for order 4); a shelf or cut twice as many times rolls off twice as hard. |
+| **gain** | Bell and the two shelves, −48…+48 dB.  Greyed out for a notch and for the cuts, which always cut. |
 
 Changes take effect while the music plays — no restarting, no re-encoding, no click.  Use the checkbox
 in a panel's header (or `Filters` in the menu bar) to switch a single filter off temporarily, and `B`
-to bypass all three at once (the settings stay as they are).
+to bypass all six at once (the settings stay as they are).
 
-**Notch or bell?**  For tonally matched notching you want a **notch**: it removes a narrow slice and
-leaves everything else alone.  A bell is for the opposite cases — softening a harsh resonance by a few
-dB without a hole, or bringing back some brightness after several notches made the music dull
-(a wide bell with +2 dB around 8 kHz does that).
+**Which one for what?**  Tonally matched notching wants a **notch**: it removes a narrow slice and
+leaves everything else alone.  A **bell** softens a harsh resonance by a few dB without punching a hole,
+or brings back brightness after several notches made the music dull (+2 dB wide around 8 kHz).  If the
+music sounds dull *and* boomy, that is a job for the shelves rather than more notches: a high shelf at
+8 kHz with +3 dB and a low shelf at 150 Hz with −2 dB costs almost nothing in the middle.  Rumble from
+a vinyl rip or a live recording goes away with a **low cut** at 40 Hz, hiss with a **high cut** at
+16 kHz — both are gentler than a bell because nothing in the range you care about is touched.
+
+**Watch the total.**  Six bands can ask for far more level than the signal has.  When the chain wants
+more than about +6 dB the filter area prints a warning, because that is the point where the output
+stage starts folding peaks — and folded peaks are the crackling you can hear without knowing where it
+comes from.  Take a shelf back or use the cuts instead of stacking boost.
 
 ## The curve
 
-The plot on the right is the summed response of all three filters, 20 Hz to 20 kHz, −96…+24 dB.
+The plot on the right is the summed response of all six filters, 20 Hz to 20 kHz, −96…+24 dB.
 
 * Drag a **handle** left/right to move that filter.  Hold **Alt** while dragging to change its gain
-  instead (bells).
+  instead (bell and shelf filters).
 * Click a handle or a panel to select a filter; the selected panel is highlighted.
-* A thin pink line marks the probe frequency, so you see exactly where the tone sits.
+* A thin red line marks the probe frequency, so you see exactly where the tone sits relative to your
+  notches.
 * The curve is drawn from the same maths the audio engine uses, so what you see is what you hear.
 
 ## Finding the frequency that bothers you
+
+The probe tone is a separate signal path: it works while nothing is playing, while paused and while
+playing, and it is mixed in *after* all six filters, so a notch can never eat the tone you are
+measuring with.  You can therefore find your frequency before you open a single file.
 
 1. Play something you like, ideally with content around the region of your tinnitus.
 2. In the **Probe tone** row under the filters, press the on/off box.  You hear a pure tone.
 3. Set the level to something you can hear clearly but that is not unpleasant — −25 dBFS is a good
    starting point.  The level is ramped, so turning it up will not slap you.
 4. Move the frequency slowly, using the arrow keys in the frequency box (1 Hz steps, **Alt** for
-   0.01 Hz).  Somewhere you will notice the probe getting louder, or "sharper", or your tinnitus
-   appearing to double.  That is your frequency; write it down or just leave the probe there.
+   0.01 Hz), the **− octave** / **+ octave** buttons (`[` and `]`) for whole steps, or the slider for a
+   sweep.  The line under the buttons shows where the three octaves below and above would be.
+   Somewhere you will notice the probe getting louder, or "sharper", or your tinnitus appearing to
+   double.  That is your frequency; write it down or just leave the probe there.
 5. Press **Copy to filter** — the selected filter is set to that frequency and switched on.  Now
    switch the probe off (box again) and listen: that's your music without that slice.
 6. Narrow or widen with `Q`, deepen with `order`.  If the ringing still sneaks through, try order 2,
    or notch a second nearby frequency with filter 2.
+
+The highest frequency the probe can reach depends on the output rate, because a tone has to stay below
+Nyquist: 3.8 kHz at 8 kHz output, 10.5 kHz at 22.05 kHz, 22.8 kHz at 48 kHz, 24 kHz at 96 kHz and
+above.  The frequency box simply refuses anything higher — an aliased probe tone would send you
+notching the wrong frequency.
 
 Tips: match the probe level down (towards −40 dBFS) while you search — the frequency where a very
 quiet tone is still audible is usually the one worth notching.  Notch on both ears if the tinnitus is
@@ -118,13 +155,33 @@ pick another one and playback continues through it immediately.  Under `Sample r
 (ALSA, PulseAudio or PipeWire through the ALSA plugin) is shown there too, and `refresh devices`
 re-reads the list after you plugged something in.
 
+### Audio buffer
+
+`Audio ▸ Audio buffer` sets how much audio the sound card asks for in one callback (the hardware
+period): *automatic* (20 ms), 5, 10, 20, 40 or 80 ms, also as `--buffer-ms 40` on the command line.
+Bigger means a busy machine, a file browser full of folders or another program stealing the CPU
+usually goes unnoticed; smaller means the knobs react a few milliseconds sooner.  The program used to
+ask the driver for its smallest period — often 2 ms, which means 750 callbacks a second and a good
+chance that one of them is served late.  20 ms is the default now.
+
+On top of that the player keeps its own reservoir: about **2 s** of decoded audio in the buffer, of
+which at least 0.5 s is held ready, and the *next* track is decoded in the background while the current
+one plays.  Those are the two reasons a track change and a click in the playlist normally cost nothing.
+
+The status line tells you what is happening there: `buffer` is how much decoded audio is waiting,
+`period` the size you chose, `N dropouts` how often the reservoir ran dry during playback, and
+`N late` how often a callback found the filters busy and handed out silence instead of waiting.
+If `dropouts` grows while you listen, pick a bigger period; if only `late` grows, the machine is
+loaded but the buffer is doing its job.
+
 `--no-sound` (or `NM_NO_SOUND=1`) runs the whole program without touching a sound device — handy over
 SSH or for testing filters visually.
 
 ## Keyboard
 
 `Space` play/pause · `Esc` stop · `←`/`→` ±5 s · `Ctrl+←`/`Ctrl+→` previous/next · `Home` to the
-start · `1` `2` `3` select filter · `Up`/`Down` volume ±5 dB (`Alt` ±1 dB) · `M` mute · `B` bypass ·
+start · `1`…`6` select filter · `[` / `]` probe one octave down/up · `Up`/`Down` volume ±5 dB
+(`Alt` ±1 dB) · `M` mute · `B` bypass ·
 `R` repeat off/all/one · `S` shuffle · `Ctrl+O` add files · `Ctrl+Shift+O` add last folder ·
 `Ctrl+R` factory filters · `Ctrl+Shift+S` save preset · `Ctrl+P` playlist on/off · `Ctrl+Q` quit ·
 `F1` this list in the program.
@@ -134,7 +191,9 @@ start · `1` `2` `3` select filter · `Up`/`Down` volume ±5 dB (`Alt` ±1 dB) �
 | Symptom | What to do |
 |---|---|
 | No sound, status bar shows an error | The chosen device disappeared or is busy.  Pick another one in `Audio`, then `refresh devices`. |
-| Sound stutters | Something else owns the device at a high priority, or the machine is loaded.  Try 48000 Hz in the `Audio` menu; the status bar shows the buffer — if it regularly drops to 0 ms you have dropouts, which the counter next to it also counts. |
+| Sound stutters | Something else owns the device at a high priority, or the machine is loaded.  Pick a bigger **Audio buffer** (40 or 80 ms) and try 48000 Hz in the `Audio` menu.  The status line separates the two failure modes: `dropouts` means the decoded reservoir ran dry (bigger buffer, fewer folders in one go), `late` means a callback could not get its turn (bigger period). |
+| It crackles or pops now and then | Usually too much total boost: the filter area warns above +6 dB, and the soft clipper folds everything above 0 dBFS.  Take a shelf back, or press `B` and compare.  If it is not the level, look at `late` in the status line and raise the period. |
+| A track change sounds like a short gap | The next track is prefetched, so this should not happen with local files.  It can on a slow network share; the prefetch simply does not finish in time. |
 | A track will not play | `--list-presets`/the error message in the status bar tells you what the decoder said.  Unusual containers (some `.m4a` with DRMs) cannot be read; everything you bought as plain MP3/AAC/FLAC works. |
 | Playlist shows file names instead of titles | The background tag reader has not got there yet, or the file has no tags. |
 | Window looks cramped | `Ctrl+P` hides the playlist, `View → Sliders in the filters` removes the sliders, and the filter row scrolls.  The layout is checked down to 520 × 400; the window size is remembered. |

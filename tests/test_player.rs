@@ -9,7 +9,8 @@ fn silent_player() -> Player {
         device_id: None,
         rate: 48_000,
         silent: true,
-    })
+            buffer_ms: 0,
+        })
 }
 
 #[test]
@@ -49,7 +50,8 @@ fn filters_survive_an_output_change() {
         device_id: None,
         rate: 44_100,
         silent: true,
-    })
+            buffer_ms: 0,
+        })
     .expect("switching to another silent output works");
     println!(
         "after output change: {:?}, {:.1} dB at 750 Hz",

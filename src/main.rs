@@ -11,7 +11,7 @@ use notchedmusic::presets;
 use notchedmusic::{VERSION, dsp};
 
 const USAGE: &str = "\
-Notched Music — an MP3 player with three live notch/bell filters
+Notched Music — an MP3 player with six live filters
 
 Usage:
   notched-music [options] [FILE or DIRECTORY ...]
@@ -21,6 +21,9 @@ Options:
                            \"Notched Music\")
   -d, --device ID          Output device id (see --list-devices), or 'default'
   -r, --rate HZ            Requested output sample rate (default 48000)
+      --buffer-ms MS       Hardware audio buffer: one sound-card callback
+                           (default 20; smaller reacts faster, bigger survives
+                           a busy machine)
       --no-sound           Start without opening an audio device
       --shot FILE          Save one rendered frame as PNG and exit (for docs)
       --size WxH           Start with this window size (minimum 520x400)
@@ -36,7 +39,8 @@ Environment:
   NM_PRESET_PATH           Extra folders to read presets from
   NM_NO_SOUND              Same as --no-sound
 
-Files may be dropped into the window; the three filters run while playing.
+Files may be dropped into the window; the six filters run while playing.
+A probe tone works on its own, also while nothing is playing.
 ";
 
 struct Options {
@@ -44,6 +48,7 @@ struct Options {
     preset: Option<String>,
     device: Option<String>,
     rate: u32,
+    buffer_ms: u32,
     no_sound: bool,
     shot: Option<PathBuf>,
     size: Option<[f32; 2]>,
@@ -61,6 +66,7 @@ fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Options, String> 
         preset: None,
         device: None,
         rate: 48000,
+        buffer_ms: 0,
         no_sound: false,
         shot: None,
         size: None,
@@ -101,6 +107,15 @@ fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Options, String> 
             "--list-presets" => o.list_presets = true,
             "--selftest" => o.selftest = true,
             "--report" => o.report = true,
+            "--buffer-ms" => {
+                let v = it.next().ok_or("--buffer-ms needs a number")?;
+                o.buffer_ms = v
+                    .parse()
+                    .map_err(|_| format!("--buffer-ms: not a number: {v}"))?;
+                if o.buffer_ms > notchedmusic::audio::device::MAX_BUFFER_MS {
+                    return Err(format!("--buffer-ms out of range: {v}"));
+                }
+            }
             "-p" | "--preset" => {
                 o.preset = Some(it.next().ok_or("--preset needs a name")?);
             }
@@ -130,6 +145,10 @@ fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Options, String> 
                     o.rate = rest
                         .parse()
                         .map_err(|_| format!("--rate: not a number: {rest}"))?;
+                } else if let Some(rest) = other.strip_prefix("--buffer-ms=") {
+                    o.buffer_ms = rest
+                        .parse()
+                        .map_err(|_| format!("--buffer-ms: not a number: {rest}"))?;
                 } else if other.starts_with('-') && other != "-" {
                     return Err(format!("unknown option: {other}"));
                 } else {
@@ -215,6 +234,7 @@ fn main() -> ExitCode {
         device_id: opts.device.clone(),
         rate: opts.rate,
         silent: opts.no_sound,
+        buffer_ms: opts.buffer_ms,
     };
     if std::env::var("NM_NO_SOUND").is_ok() {
         output.silent = true;
@@ -435,6 +455,222 @@ fn selftest() -> Result<(), String> {
     if eng.set_band(0, &bad).is_ok() {
         return Err("engine accepted Q = 1e9".into());
     }
+
+    // 10. Every shape has to sit on the frequency the panel shows it at, at
+    //     every rate a card can be talked into: 8 kHz as much as 192 kHz.  This
+    //     is the check that catches a filter that EQs the wrong note.
+    const RATES: [f64; 10] = [
+        8_000.0, 11_025.0, 16_000.0, 22_050.0, 32_000.0, 44_100.0, 48_000.0, 88_200.0, 96_000.0,
+        192_000.0,
+    ];
+    for fs in RATES {
+        let f0 = (fs * 0.2).clamp(30.0, 8_000.0);
+        let n = biquad::notch(f0, fs, 8.0).map_err(|e| format!("{fs} Hz notch: {e}"))?;
+        let deep = n.response_db(f0, fs);
+        if deep > -100.0 {
+            return Err(format!("notch at {f0:.0} Hz on {fs} Hz only {deep:.1} dB deep"));
+        }
+        for (name, c) in [
+            ("low cut", biquad::lowcut(f0, fs, 0.707).map_err(|e| format!("{fs} Hz low cut: {e}"))?),
+            (
+                "high cut",
+                biquad::highcut(f0, fs, 0.707).map_err(|e| format!("{fs} Hz high cut: {e}"))?,
+            ),
+        ] {
+            let at = c.response_db(f0, fs);
+            if (at + 3.0103).abs() > 0.05 {
+                return Err(format!("{name} at {f0:.0} Hz on {fs} Hz: {at:+.2} dB at f0, want -3.01"));
+            }
+        }
+        for (name, low) in [("low shelf", true), ("high shelf", false)] {
+            let c = if low {
+                biquad::lowshelf(f0, fs, 0.707, 9.0)
+            } else {
+                biquad::highshelf(f0, fs, 0.707, 9.0)
+            }
+            .map_err(|e| format!("{fs} Hz {name}: {e}"))?;
+            let at = c.response_db(f0, fs);
+            if (at - 4.5).abs() > 0.05 {
+                return Err(format!(
+                    "{name} at {f0:.0} Hz on {fs} Hz: {at:+.2} dB at f0, want half of +9 dB"
+                ));
+            }
+            let boost_f = (f0 / 8.0).max(10.0);
+            let flat_f = (f0 * 8.0).min(fs * 0.49);
+            let (boost, flat) = if low {
+                (c.response_db(boost_f, fs), c.response_db(flat_f, fs))
+            } else {
+                (c.response_db(flat_f, fs), c.response_db(boost_f, fs))
+            };
+            if boost < 8.4 {
+                return Err(format!("{name} at {f0:.0} Hz on {fs} Hz only {boost:+.2} dB deep in the boosted band"));
+            }
+            if flat.abs() > 0.35 {
+                return Err(format!("{name} at {f0:.0} Hz on {fs} Hz: {flat:+.2} dB on the flat side"));
+            }
+        }
+        let bell = biquad::bell(f0, fs, 2.0, -6.0).map_err(|e| format!("{fs} Hz bell: {e}"))?;
+        let at = bell.response_db(f0, fs);
+        if (at + 6.0).abs() > 0.05 {
+            return Err(format!("bell at {f0:.0} Hz on {fs} Hz: {at:+.2} dB at f0, want -6"));
+        }
+    }
+
+    // 11. The probe tone must play the frequency the panel shows, at every rate,
+    //     and must never be asked for above Nyquist.  One second of samples per
+    //     rate puts the tone exactly on a analysis bin, so the measurement below
+    //     is the amplitude, not an estimate.
+    use notchedmusic::dsp::pump::{self, ProbeSettings, Pump};
+    for fs in RATES {
+        let limit = pump::probe_limit(fs);
+        if !(limit < fs * 0.5 && limit >= 1.0) {
+            return Err(format!("probe limit {limit:.1} Hz on {fs} Hz reaches Nyquist"));
+        }
+        // An integer number of hertz: one second of samples then puts the tone
+        // exactly on an analysis bin.  Never above what the pump allows.
+        let want = (fs * 0.2).floor().min(pump::probe_limit(fs).floor());
+        let mut pmp = Pump::new(fs);
+        pmp.set_probe(want, -18.0);
+        let got = pmp.probe();
+        if (got.freq - want).abs() > 1e-9 {
+            return Err(format!("probe on {fs} Hz: panel says {:.1} Hz, asked for {want:.1}", got.freq));
+        }
+        let frames = fs as usize;
+        let mut buf = vec![0.0f32; frames * 2];
+        // The level stage needs its ramp, and the buffer starts empty because
+        // the tone is mixed into whatever the decoder handed over.
+        for _ in 0..3 {
+            buf.iter_mut().for_each(|v| *v = 0.0);
+            pmp.process(&mut buf, frames);
+        }
+        let left: Vec<f32> = buf.iter().step_by(2).copied().collect();
+        let level = ProbeSettings {
+            enabled: true,
+            freq: got.freq,
+            level_db: -18.0,
+        }
+        .amplitude();
+        let at = tone_amplitude(&left, fs, want);
+        if (at - level).abs() > 0.01 * level {
+            return Err(format!(
+                "probe on {fs} Hz measures {at:.5} amplitude at {want:.0} Hz, asked for {level:.5}"
+            ));
+        }
+        let other = tone_amplitude(&left, fs, want * 1.5);
+        if other > 0.02 * level {
+            return Err(format!("probe on {fs} Hz also plays at {:.0} Hz ({other:.5})", want * 1.5));
+        }
+        // Too high a request is clamped to just under Nyquist, not aliased.  A
+        // fresh pump, because a running tone glides to its new frequency.
+        let mut high = Pump::new(fs);
+        high.set_probe(fs * 0.9, -18.0);
+        if (high.probe().freq - limit).abs() > 1e-9 {
+            return Err(format!(
+                "a {:.0} Hz probe request on {fs} Hz became {:.1} Hz, limit is {limit:.1}",
+                fs * 0.9,
+                high.probe().freq
+            ));
+        }
+        // And the octave buttons: doubling, halving, and stopping at the limit.
+        let up = pump::octave(1000.0, 1, limit);
+        let down = pump::octave(1000.0, -1, limit);
+        if (up - 2000.0).abs() > 1e-9 || (down - 500.0).abs() > 1e-9 {
+            return Err(format!("octave buttons on {fs} Hz: {up:.1} / {down:.1} Hz"));
+        }
+        if pump::octave(15_000.0, 1, 22_050.0) > 22_050.0 {
+            return Err("an octave step can go past the limit".into());
+        }
+    }
+
+    // 12. The probe has to work without the player and without the filters.
+    let fs = 48_000.0f64;
+    let (_w, reader) = notchedmusic::audio::ring::ring(4096, 2);
+    let mut engine = dsp::EqEngine::new(fs, 2);
+    let mut at_tone = dsp::Band::off();
+    at_tone.enabled = true;
+    at_tone.freq = 1000.0;
+    at_tone.q = 8.0;
+    at_tone.order = 4;
+    engine.set_band(0, &at_tone).map_err(|e| e.to_string())?;
+    let mut core = notchedmusic::audio::device::AudioCore::new(
+        engine,
+        Pump::new(fs),
+        reader,
+        2,
+        fs,
+    );
+    core.set_probe(ProbeSettings {
+        enabled: true,
+        freq: 1000.0,
+        level_db: -18.0,
+    });
+    core.set_active(false);
+    let mut buf = vec![0.0f32; 1920 * 2];
+    for _ in 0..8 {
+        core.render(&mut buf, 1920);
+    }
+    let left: Vec<f32> = buf.iter().step_by(2).copied().collect();
+    let stopped = tone_amplitude(&left, fs, 1000.0);
+    if stopped < 0.11 {
+        return Err(format!("probe with the player stopped: {stopped:.5} at 1 kHz"));
+    }
+    core.set_active(true);
+    for _ in 0..8 {
+        core.render(&mut buf, 1920);
+    }
+    let left: Vec<f32> = buf.iter().step_by(2).copied().collect();
+    if (tone_amplitude(&left, fs, 1000.0) - stopped).abs() > 0.005 {
+        return Err("the probe tone changed when the player started".into());
+    }
+    let mut second = dsp::Band::off();
+    second.enabled = true;
+    second.freq = 1000.0;
+    second.q = 12.0;
+    second.order = 4;
+    core.set_band(1, &second).map_err(|e| e.to_string())?;
+    for _ in 0..24 {
+        core.render(&mut buf, 1920);
+    }
+    let left: Vec<f32> = buf.iter().step_by(2).copied().collect();
+    let after = tone_amplitude(&left, fs, 1000.0);
+    if (after - stopped).abs() > 0.005 {
+        return Err(format!(
+            "a notch at the tone's own frequency moved the tone to {after:.5}"
+        ));
+    }
+    let mut check = dsp::EqEngine::new(fs, 2);
+    check.set_band(0, &at_tone).map_err(|e| e.to_string())?;
+    check.set_band(1, &second).map_err(|e| e.to_string())?;
+    if check.response_db(1000.0) > -100.0 {
+        return Err("the filters themselves are not deep at 1 kHz".into());
+    }
+
+    // 13. Dropouts have to be reported honestly: the empty blocks before audio
+    //     starts are a cold start, an empty block in the middle of a stream is
+    //     the hole people actually hear.
+    let (mut w, reader) = notchedmusic::audio::ring::ring(2048, 2);
+    let mut core = notchedmusic::audio::device::AudioCore::new(
+        dsp::EqEngine::new(fs, 2),
+        Pump::new(fs),
+        reader,
+        2,
+        fs,
+    );
+    core.set_active(true);
+    let mut out = vec![0.0f32; 256 * 2];
+    for _ in 0..8 {
+        core.render(&mut out, 256);
+    }
+    if core.underruns.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+        return Err("a cold start was counted as a dropout".into());
+    }
+    w.write(&vec![0.2f32; 512 * 2], 512);
+    for _ in 0..16 {
+        core.render(&mut out, 256);
+    }
+    if core.underruns.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+        return Err("a stream that ran dry during playback was not counted".into());
+    }
     Ok(())
 }
 
@@ -535,7 +771,31 @@ fn report() {
     }
 
     println!();
-    println!("Three filters in series (the whole chain, not one after another)");
+    println!("Six shapes at the rates a card can be set to — each at its own frequency");
+    println!(
+        "{:>8}  {:>7}  {:>9}  {:>10}  {:>11}  {:>10}",
+        "rate", "f0", "notch", "cut at f0", "shelf at f0", "probe max"
+    );
+    for fs in [8_000.0f64, 16_000.0, 22_050.0, 44_100.0, 48_000.0, 96_000.0, 192_000.0] {
+        let f0 = (fs * 0.2).clamp(30.0, 8_000.0);
+        let n = biquad::notch(f0, fs, 8.0).unwrap();
+        let lc = biquad::lowcut(f0, fs, 0.707).unwrap();
+        let hc = biquad::highcut(f0, fs, 0.707).unwrap();
+        let ls = biquad::lowshelf(f0, fs, 0.707, 9.0).unwrap();
+        let hs = biquad::highshelf(f0, fs, 0.707, 9.0).unwrap();
+        println!(
+            "{:>8.0}  {:>7.0}  {:>9}  {:>10.2}  {:>11.2}  {:>10.0}",
+            fs,
+            f0,
+            depth(n.response_db(f0, fs)),
+            lc.response_db(f0, fs).max(hc.response_db(f0, fs)),
+            ls.response_db(f0, fs).max(hs.response_db(f0, fs)),
+            notchedmusic::dsp::pump::probe_limit(fs)
+        );
+    }
+
+    println!();
+    println!("Six filters in series (the whole chain, not one after another)");
     let mut engine = notchedmusic::dsp::EqEngine::new(FS, 2);
     let mut a = notchedmusic::dsp::Band::off();
     a.kind = biquad::FilterKind::Notch;
@@ -556,7 +816,30 @@ fn report() {
     engine.set_band(0, &a).unwrap();
     engine.set_band(1, &b).unwrap();
     engine.set_band(2, &c).unwrap();
-    for f in [120.0, 1000.0, 4000.0, 8000.0, 12_000.0, 16_000.0] {
+    let mut d = notchedmusic::dsp::Band::off();
+    d.kind = biquad::FilterKind::LowCut;
+    d.freq = 40.0;
+    d.q = 0.707;
+    d.enabled = true;
+    let mut e = notchedmusic::dsp::Band::off();
+    e.kind = biquad::FilterKind::HighShelf;
+    e.freq = 8_000.0;
+    e.q = 0.707;
+    e.gain_db = 3.0;
+    e.enabled = true;
+    let mut g = notchedmusic::dsp::Band::off();
+    g.kind = biquad::FilterKind::HighCut;
+    g.freq = 18_000.0;
+    g.q = 0.707;
+    g.enabled = true;
+    engine.set_band(3, &d).unwrap();
+    engine.set_band(4, &e).unwrap();
+    engine.set_band(5, &g).unwrap();
+    for f in [40.0, 120.0, 1000.0, 4000.0, 8000.0, 12_000.0, 18_000.0] {
         println!("  {:>7.0} Hz  {:>8.2} dB", f, engine.response_db(f));
     }
+    println!(
+        "  biggest boost in the chain: {:+.1} dB (the level stage starts folding above ~0 dBFS)",
+        engine.peak_boost_db()
+    );
 }

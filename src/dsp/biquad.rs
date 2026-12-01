@@ -7,17 +7,28 @@
 //! H(z) = (b0 + b1·z⁻¹ + b2·z⁻²) / (1 + a1·z⁻¹ + a2·z⁻²)
 //! ```
 //!
-//! Only the two shapes that notched music / tinnitus retraining actually needs
-//! are implemented:
+//! Six shapes are implemented:
 //!
 //! * [`FilterKind::Notch`] – band-stop with transmission zeros exactly at ±f0,
 //!   which is what allows notch depths far beyond 100 dB.
 //! * [`FilterKind::Bell`] – peaking boost/cut of `gain_db` at f0, symmetric on
 //!   the logarithmic frequency axis.
+//! * [`FilterKind::LowShelf`] / [`FilterKind::HighShelf`] – `gain_db` of
+//!   boost/cut below / above f0, flat on both sides.  These keep the music
+//!   natural: nothing is removed, one side is simply turned up or down.
+//! * [`FilterKind::LowCut`] – high-pass, throws away everything *below* f0
+//!   (rumble, the fundamental of a humming tone).
+//! * [`FilterKind::HighCut`] – low-pass, throws away everything *above* f0
+//!   (hiss, the harsh top end).
 //!
 //! Q definition (cookbook): `Q = f0 / BW`, where BW is the bandwidth measured at
-//! the half-power / half-gain points (−3.01 dB for a notch, `gain_db / 2` for a
-//! bell).
+//! the half-power / half-gain points (−3.01 dB for a notch and for the cuts,
+//! `gain_db / 2` for a bell and for the shelves).
+//!
+//! Naming of the two cuts follows what players call them, not what they are:
+//! a *low cut* removes lows, so electrically it is a **high-pass**; a *high
+//! cut* removes highs, so it is a **low-pass**.  The JSON keys are `lowcut` /
+//! `highcut` to keep preset files readable for humans.
 
 use std::f64::consts::PI;
 
@@ -37,8 +48,11 @@ pub const MAX_GAIN_DB: f64 = 48.0;
 pub const MIN_F0_RATIO: f64 = 1e-6;
 /// …and clearly below Nyquist.
 pub const MAX_F0_RATIO: f64 = 1.0 - 1e-3;
-/// A notch bandwidth is quoted at the half-power point.
+/// A notch bandwidth is quoted at the half-power point.  The same level is used
+/// for the two cuts, which is the usual corner definition.
 pub const NOTCH_LEVEL_DB: f64 = -3.010_299_956_639_551_4;
+/// Slope of one biquad section, in dB per octave, for the cut filters.
+pub const SLOPE_DB_PER_OCTAVE: f64 = 12.0;
 
 /// Invalid filter parameters.
 #[derive(Error, Debug, Clone, PartialEq)]
@@ -160,13 +174,35 @@ pub enum FilterKind {
     Notch,
     /// Peaking boost/cut.
     Bell,
+    /// Boost/cut of everything below f0.
+    LowShelf,
+    /// Boost/cut of everything above f0.
+    HighShelf,
+    /// High-pass: removes everything below f0.
+    LowCut,
+    /// Low-pass: removes everything above f0.
+    HighCut,
 }
 
 impl FilterKind {
+    /// Every shape there is, in the order the menu offers them.
+    pub const ALL: [FilterKind; 6] = [
+        FilterKind::Notch,
+        FilterKind::Bell,
+        FilterKind::LowShelf,
+        FilterKind::HighShelf,
+        FilterKind::LowCut,
+        FilterKind::HighCut,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
             FilterKind::Notch => "Notch",
             FilterKind::Bell => "Bell",
+            FilterKind::LowShelf => "Low shelf",
+            FilterKind::HighShelf => "High shelf",
+            FilterKind::LowCut => "Low cut",
+            FilterKind::HighCut => "High cut",
         }
     }
 
@@ -175,6 +211,35 @@ impl FilterKind {
         match self {
             FilterKind::Notch => "notch",
             FilterKind::Bell => "bell",
+            FilterKind::LowShelf => "lowshelf",
+            FilterKind::HighShelf => "highshelf",
+            FilterKind::LowCut => "lowcut",
+            FilterKind::HighCut => "highcut",
+        }
+    }
+
+    /// Does this shape use `gain_db`?  Notch and the two cuts do not.
+    pub fn uses_gain(self) -> bool {
+        matches!(
+            self,
+            FilterKind::Bell | FilterKind::LowShelf | FilterKind::HighShelf
+        )
+    }
+
+    /// One-sided shapes, where f0 is a corner rather than a centre.
+    pub fn is_cut(self) -> bool {
+        matches!(self, FilterKind::LowCut | FilterKind::HighCut)
+    }
+
+    /// What the shape does, for the combo box in the filter panel.
+    pub fn hint(self) -> &'static str {
+        match self {
+            FilterKind::Notch => "Notch (cut out one tone)",
+            FilterKind::Bell => "Bell (boost or cut a band)",
+            FilterKind::LowShelf => "Low shelf (bass up/down)",
+            FilterKind::HighShelf => "High shelf (treble up/down)",
+            FilterKind::LowCut => "Low cut (roll off the bass)",
+            FilterKind::HighCut => "High cut (roll off the treble)",
         }
     }
 }
@@ -251,6 +316,112 @@ pub fn bell(freq: f64, fs: f64, q: f64, gain_db: f64) -> Result<Coefs, FilterErr
     Ok(c)
 }
 
+/// Low shelf: `gain_db` of boost/cut below `freq`, flat above it.  `q` controls
+/// how much ringing the transition has, exactly like on the other shapes.
+///
+/// A shelf is built from an analog prototype and the bilinear transform rather
+/// than from a cookbook line, because the shelf formulas floating around differ
+/// in where the `A` sits and several of them do *not* put the half-gain point at
+/// f0.  With `A = 10^(gain_db/40)`, the prewarped `k = tan(pi f0 / fs)` and the
+/// damping of [`shelf_damping`], the analogue prototype is
+/// `A (s^2 + a_z s + A) / (A s^2 + a_p s + 1)`: exactly `gain_db` down to f0,
+/// exactly 0 dB above it, and exactly `gain_db/2` at f0 itself — at every
+/// sample rate, because `k = tan(pi f0 / fs)` prewarps f0 onto the prototype's
+/// corner.  Getting the constant terms in that prototype right matters: with a
+/// `1` where the `A` belongs the shape silently turns into a bell that is flat
+/// at both ends.  [`highshelf`] is the same prototype with `s` flipped,
+/// `A (A s^2 + a_z s + 1) / (s^2 + a_p s + A)`.
+pub fn lowshelf(freq: f64, fs: f64, q: f64, gain_db: f64) -> Result<Coefs, FilterError> {
+    validate(freq, fs, q, gain_db)?;
+    let a = 10.0f64.powf(gain_db / 40.0);
+    let k = (PI * freq / fs).tan();
+    let (ap, az) = shelf_damping(a, q);
+    let (b0, b1, b2) = (
+        1.0 + az * k + a * k * k,
+        2.0 * (a * k * k - 1.0),
+        1.0 - az * k + a * k * k,
+    );
+    let (a0, a1, a2) = (a + ap * k + k * k, 2.0 * (k * k - a), a - ap * k + k * k);
+    let c = Coefs {
+        b0: a * b0 / a0,
+        b1: a * b1 / a0,
+        b2: a * b2 / a0,
+        a1: a1 / a0,
+        a2: a2 / a0,
+    };
+    c.check_stable()?;
+    Ok(c)
+}
+
+/// High shelf: `gain_db` of boost/cut above `freq`, flat below it.
+pub fn highshelf(freq: f64, fs: f64, q: f64, gain_db: f64) -> Result<Coefs, FilterError> {
+    validate(freq, fs, q, gain_db)?;
+    let a = 10.0f64.powf(gain_db / 40.0);
+    let k = (PI * freq / fs).tan();
+    let (ap, az) = shelf_damping(a, q);
+    let (b0, b1, b2) = (a + az * k + k * k, 2.0 * (k * k - a), a - az * k + k * k);
+    let (a0, a1, a2) = (
+        1.0 + ap * k + a * k * k,
+        2.0 * (a * k * k - 1.0),
+        1.0 - ap * k + a * k * k,
+    );
+    let c = Coefs {
+        b0: a * b0 / a0,
+        b1: a * b1 / a0,
+        b2: a * b2 / a0,
+        a1: a1 / a0,
+        a2: a2 / a0,
+    };
+    c.check_stable()?;
+    Ok(c)
+}
+
+/// Damping of the shelf prototype: pole and zero get the same value, which is
+/// what pins the half-gain point to f0 for any gain and any slope.  The band's
+/// Q is read as the shelf slope, 0.707 meaning the standard S = 1; a higher Q
+/// makes the transition steeper and adds a little resonance at the corner.
+fn shelf_damping(a: f64, q: f64) -> (f64, f64) {
+    let slope = (q / std::f64::consts::FRAC_1_SQRT_2).clamp(0.1, 8.0);
+    let d = (a / slope).sqrt();
+    (d, d)
+}
+
+/// Low cut = high-pass: everything below `freq` is thrown away.
+pub fn lowcut(freq: f64, fs: f64, q: f64) -> Result<Coefs, FilterError> {
+    validate(freq, fs, q, 0.0)?;
+    let w0 = 2.0 * PI * freq / fs;
+    let (s0, cw) = w0.sin_cos();
+    let alpha = s0 / (2.0 * q);
+    let a0 = 1.0 + alpha;
+    let c = Coefs {
+        b0: (1.0 + cw) / 2.0 / a0,
+        b1: -(1.0 + cw) / a0,
+        b2: (1.0 + cw) / 2.0 / a0,
+        a1: -2.0 * cw / a0,
+        a2: (1.0 - alpha) / a0,
+    };
+    c.check_stable()?;
+    Ok(c)
+}
+
+/// High cut = low-pass: everything above `freq` is thrown away.
+pub fn highcut(freq: f64, fs: f64, q: f64) -> Result<Coefs, FilterError> {
+    validate(freq, fs, q, 0.0)?;
+    let w0 = 2.0 * PI * freq / fs;
+    let (s0, cw) = w0.sin_cos();
+    let alpha = s0 / (2.0 * q);
+    let a0 = 1.0 + alpha;
+    let c = Coefs {
+        b0: (1.0 - cw) / 2.0 / a0,
+        b1: (1.0 - cw) / a0,
+        b2: (1.0 - cw) / 2.0 / a0,
+        a1: -2.0 * cw / a0,
+        a2: (1.0 - alpha) / a0,
+    };
+    c.check_stable()?;
+    Ok(c)
+}
+
 /// Design one filter of the given kind.
 pub fn design(
     kind: FilterKind,
@@ -262,6 +433,10 @@ pub fn design(
     match kind {
         FilterKind::Notch => notch(freq, fs, q),
         FilterKind::Bell => bell(freq, fs, q, gain_db),
+        FilterKind::LowShelf => lowshelf(freq, fs, q, gain_db),
+        FilterKind::HighShelf => highshelf(freq, fs, q, gain_db),
+        FilterKind::LowCut => lowcut(freq, fs, q),
+        FilterKind::HighCut => highcut(freq, fs, q),
     }
 }
 

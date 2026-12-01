@@ -1,6 +1,6 @@
 # Notched Music (Rust)
 
-**NotchedMusic-RustPlayer** — a Linux music player with three live band-stop/band-pass filters.
+**NotchedMusic-RustPlayer** — a Linux music player with six live filters: notch, bell, shelf and cut.
 
 A small, self-contained music player for Linux that cuts narrow notches into music while it plays.
 It is made for **tinnitus retraining / notched audio**: you find the frequency that bothers your ears,
@@ -9,7 +9,8 @@ time, without re-encoding your files.
 
 [![CI](https://github.com/denis-1337/NotchedMusic-RustPlayer/actions/workflows/ci.yml/badge.svg)](https://github.com/denis-1337/NotchedMusic-RustPlayer/actions/workflows/ci.yml)
 
-![The window: playlist, response curve with a deep notch at 4 kHz, three filter panels](docs/oberflaeche.png)
+![The window: playlist, response curve, six filter panels with notch, bell, shelf and cut filters](docs/oberflaeche.png)
+
 
 Written in Rust. One binary, no Python, no ffmpeg, no Qt, no web runtime.
 
@@ -17,19 +18,27 @@ Written in Rust. One binary, no Python, no ffmpeg, no Qt, no web runtime.
 
 ## What it does
 
-* **Three filters in series**, each of them either
-  * a **notch** (band-stop) that removes a tone, or
-  * a **bell** (peaking) that softens or lifts a band.
+* **Six filters in series**, each of them one of six shapes:
+  * a **notch** (band-stop) that removes one tone,
+  * a **bell** (peaking) that softens or lifts a band,
+  * a **low shelf** / **high shelf** that turns bass or treble up or down without touching the middle,
+  * a **low cut** / **high cut** that rolls off everything under / over the frequency (rumble, hiss).
 * **Precise controls**: frequency in 0.01 Hz steps, Q from 0.05 to 200, gain ±48 dB, order 1…4
   (a filter can be stacked up to four times for depth).
 * Everything is applied **while the music plays** — a change is audible in about a third of a second
   and never clicks, because filter coefficients are cross-faded, not swapped.
 * **Live response curve** you can drag: grab a handle and pull the notch across the spectrum.
-* **Tone probe**: play a quiet sine (20 Hz…20 kHz, level adjustable) to find your frequency, then copy
-  it straight into a filter.
+* **Tone probe**: a quiet sine (1 Hz up to just under Nyquist, level adjustable) to find your
+  frequency, then copy it straight into a filter.  It runs on its own — while the music is stopped,
+  paused or playing — and it is mixed in *after* the filters, so a notch can never swallow the tone you
+  are measuring with.  `− octave` / `+ octave` buttons (and `[` / `]`) jump whole octaves.
 * **Playlists**: drop files or whole folders, queue up an album, shuffle, repeat, seek.
   Decodes MP3, AAC/M4A, Ogg, FLAC, WAV and more — no external program needed.
-* Goes down to 520 × 400: the filter row gives up its sliders, transport and status line split into
+* **Keeps its buffer out of the trouble**: about 2 s of decoded audio waiting, the next track decoded
+  in the background, and a hardware period you can set to 5…80 ms (`Audio ▸ Audio buffer`,
+  `--buffer-ms`).  The status line distinguishes the two ways audio can go wrong: *dropouts* (the
+  reservoir ran dry) and *late* callbacks (the machine was busy).
+* Goes down to 520 × 400: the filter panels give up their sliders, transport and status line split into
   two rows, and `Ctrl+P` hides the playlist altogether
 * Remembers everything: the last filters, volume, window size and the chosen output device come back
   on the next start.
@@ -98,12 +107,16 @@ most tonally matched notches end up. If you already know your frequency, just ty
 
 ## Filters
 
-| | Notch | Bell |
-|---|---|---|
-| removes | one tone | — |
-| adds | — | one band (up to +48 dB) or softens it (down to −48 dB) |
-| width | `Q` (higher = narrower) | `Q` |
-| depth | `order` 1…4 (each stage adds ~6 dB more at the centre) | gain |
+| | Notch | Bell | Low / high shelf | Low / high cut |
+|---|---|---|---|---|
+| removes | one tone | — | — | everything under / over f0 |
+| adds | — | one band, ±48 dB | one side of f0, ±48 dB | — |
+| `Q` | width (higher = narrower) | width | slope of the transition | width of the corner |
+| `order` | 1…4, each stage deepens the hole | multiplies the gain | steepens the roll-off | steepens the roll-off |
+
+Six panels, six colours, all of them live while the music plays.  `B` bypasses the whole chain.
+
+![Six filter panels — low cut, low shelf, bell, notch, high shelf, high cut — with the response curve and the probe tone row below them](docs/filter_und_probenton.png)
 
 Measured on this build (`notched-music --report`):
 
@@ -115,17 +128,22 @@ Notch at 2000 Hz, Q 1 — depth and width by order
      3    < -300 dB       843 … 4648 Hz
      4    < -300 dB       751 … 5177 Hz
 
-Bell at 1000 Hz, Q 1 — does it reach the asked-for gain?
-    asked    measured
-  -24.0 dB    -24.00 dB
-  -12.0 dB    -12.00 dB
-   -6.0 dB     -6.00 dB
-    3.0 dB      3.00 dB
-   12.0 dB      12.00 dB
+Six shapes at the rates a card can be set to — each at its own frequency
+    rate       f0      notch   cut at f0  shelf at f0   probe max
+    8000     1600     -299.7       -3.01         4.50        3800
+   16000     3200     -299.7       -3.01         4.50        7600
+   22050     4410     -299.7       -3.01         4.50       10474
+   44100     8000     -298.9       -3.01         4.50       20948
+   48000     8000     < -300       -3.01         4.50       22800
+   96000     8000     -285.7       -3.01         4.50       24000
+  192000     8000     -277.4       -3.01         4.50       24000
 ```
 
 A notch at its own frequency is numerically a perfect zero (below −300 dB), a bell hits its gain to
-0.01 dB. In a live recording through a PipeWire null sink, switching a 4 kHz/Q 2.8 notch on while a
+0.01 dB, a cut sits at exactly −3.01 dB on its own frequency and a shelf at exactly half of its gain —
+on an 8 kHz output as much as on 192 kHz.  The probe column is the highest test tone that rate allows
+(95 % of Nyquist, capped at 24 kHz): a probe that aliased would send you notching the wrong frequency,
+which is exactly what an earlier version of this program did (its oscillator was 2π times too high). In a live recording through a PipeWire null sink, switching a 4 kHz/Q 2.8 notch on while a
 1 kHz reference tone kept playing moved the 4 kHz tone from −14.0 dBFS to −123.6 dBFS while the
 reference stayed at −14.0 dBFS — the filter does exactly what it is told and nothing else.
 
@@ -135,9 +153,9 @@ reference stayed at −14.0 dBFS — the filter does exactly what it is told and
 |---|---|
 | Playlist (left) | rows, double-click to play, `Add…`, `Remove`, `Up`, `Down`; files can be dropped into the window from any file manager |
 | Curve (right) | frequency/dB plot; drag a handle sideways to move a filter, hold **Alt** while dragging to change its gain (bell filters) |
-| Filter panels | kind, frequency, Q, order, gain; the panel border shows which filter is selected |
-| Probe | test tone with its own frequency and level |
-| Status bar | playback state, sample rate, output device, buffer fill, level meter |
+| Filter panels | six of them: kind, frequency (with ÷2/×2), Q, order, gain; the panel border shows which filter is selected; a warning appears when the chain asks for more boost than the output can carry |
+| Probe | test tone: frequency, level, − octave / + octave, "Copy to filter" |
+| Status bar | playback state, sample rate, output device, buffer fill, period size, dropouts, late callbacks, level meter |
 
 Keyboard:
 
@@ -147,7 +165,8 @@ Keyboard:
 | `Esc` | stop |
 | `←` / `→` | 5 seconds back / forward |
 | `Ctrl+←` / `Ctrl+→` | previous / next track |
-| `1` `2` `3` | select filter 1/2/3 |
+| `1` … `6` | select filter 1…6 |
+| `[` / `]` | probe tone one octave down / up |
 | `Up` / `Down` | volume ±5 dB (**Alt** for ±1 dB) |
 | `M` | mute |
 | `B` | bypass all filters |
@@ -171,6 +190,7 @@ notched-music [options] [files or folders …]
   -p, --preset NAME      start with this preset
   -d, --device ID        output device, see --list-devices ("default" = system default)
   -r, --rate HZ          output sample rate (8000…192000, default 48000)
+      --buffer-ms MS     hardware audio period: 0 (automatic, 20 ms), 2…200 ms
       --size WxH         window size to start with, e.g. 800x600 (smallest 520x400)
       --no-sound         decode and filter without opening a sound device
       --list-devices     print the output devices this machine offers
@@ -190,12 +210,14 @@ own music is, `XDG_CONFIG_HOME` moves the configuration folder.
 | File | Purpose |
 |---|---|
 | `~/.config/notchedmusic/last-settings.json` | filters, volume, knee, probe — written automatically |
-| `~/.config/notchedmusic/settings.json` | output device and rate, window size, playlist and slider visibility, last folder, preset name |
+| `~/.config/notchedmusic/settings.json` | output device and rate, audio period, window size, playlist and slider visibility, last folder, preset name |
 | `~/.config/notchedmusic/presets/*.json` | your own presets |
 | wherever you save them | playlist files: one path per line, starting with `# notchedmusic playlist v1` |
 
 Nothing leaves your machine, no network access at runtime. Preset files are plain JSON and can be
-shared; older presets from earlier versions are read as they are.
+shared; older presets from earlier versions are read as they are — a file with three bands simply gets
+three disabled bands on top, and the six kind names are `notch`, `bell`, `lowshelf`, `highshelf`,
+`lowcut`, `highcut`.
 
 ## Tests
 
@@ -203,11 +225,18 @@ shared; older presets from earlier versions are read as they are.
 NM_TEST_MUSIK="/path/to/your/music" cargo test --offline
 ```
 
-23 tests cover the biquad maths (against analytic references), the filter chain against a direct
-cascade, live filter switching (click-free), the resampler (length and aliasing), preset files,
-decoding of real files (duration, seeking, chunk-wise reading, garbage files) and, if a sound device
-exists, three seconds of real output without a single dropout. Without a sound device those tests step
+39 tests cover the biquad maths for all six shapes at ten sample rates (8 kHz … 192 kHz), the filter
+chain against a direct cascade, live filter switching (click-free, including a +12 dB shelf switched in
+while a tone plays), the six-band chain at maximum boost (finite, and never past the soft clipper), the
+probe tone's frequency and level at every rate, octave buttons and their Nyquist clamp, the ring buffer
+(a track change really throws away what was still buffered), the resampler (length and aliasing),
+preset files, decoding of real files (duration, seeking, chunk-wise reading, garbage files) and, if a
+sound device exists, three seconds of real output plus a deliberately busy 1.6 s window — UI work,
+filter changes and a lock held on purpose — with zero dropouts. Without a sound device those tests step
 aside instead of failing.
+
+`notched-music --selftest` runs the same analytic checks without a test harness; `--report` prints the
+measured tables quoted above.
 
 ## License
 

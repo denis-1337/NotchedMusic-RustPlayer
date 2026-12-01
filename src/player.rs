@@ -12,15 +12,19 @@
 //!   status snapshot come out.  Nothing in the GUI touches the ring directly.
 //!
 //! A file is decoded completely (a song is a few tens of megabytes), which
-//! makes seeking an index calculation and the transition between two tracks
-//! free of decode hiccups.
+//! makes seeking an index calculation.  The **next** file is decoded on a helper
+//! thread while the current one plays, so a track change is not a gap: without
+//! that, the new track's whole decode time would be silence between two songs —
+//! a dropout no underrun counter in this program can even see, because the sound
+//! card is simply handed nothing.
 
 use std::collections::VecDeque;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -32,11 +36,11 @@ use crate::decode::{self, Decoded};
 use crate::dsp::Meter;
 use crate::dsp::pump::ProbeSettings;
 use crate::presets::Preset;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 /// How much audio the ring should hold: long enough that a scheduler hiccup
-/// stays inaudible, short enough that a knob move is heard immediately.
-pub const DEFAULT_TARGET_FILL_SEC: f64 = 0.35;
+/// stays inaudible, short enough that a knob move is heard immediately.  The
+/// ring itself is four times this big.
+pub const DEFAULT_TARGET_FILL_SEC: f64 = 0.5;
 /// Frames the feeder hands over per step.
 const FILL_CHUNK_FRAMES: usize = 4096;
 /// Feeder period.
@@ -143,6 +147,9 @@ pub enum PlayerEvent {
     TrackFinished(usize),
     Stopped,
     Error(String),
+    /// Worth a line in the status bar, but not an error: e.g. a filter that had
+    /// to be pulled below the Nyquist frequency of a new output rate.
+    Notice(String),
     /// The feeder could not open anything more (playlist empty or all broken).
     Idle,
 }
@@ -157,6 +164,11 @@ pub struct Status {
     pub level: Meter,
     pub underruns: u64,
     pub missing_frames: u64,
+    /// Callbacks that found the core locked and emitted silence instead of
+    /// waiting for the GUI.
+    pub blocked: u64,
+    /// Hardware period the callback runs at, in milliseconds.
+    pub buffer_ms: f64,
     pub fill_frames: usize,
     pub decoding: bool,
     pub last_error: String,
@@ -206,6 +218,12 @@ struct Feeder {
     order: Vec<usize>,
     cursor_in_order: usize,
     decoded: Option<Arc<Decoded>>,
+    /// Already decoded next track (index, audio), prepared on a helper thread.
+    pending: Option<(usize, Arc<Decoded>)>,
+    /// Handle of the helper thread that is decoding right now.
+    prefetch: Option<(usize, Receiver<Arc<Decoded>>)>,
+    /// Counts callbacks that had to emit silence because the core was locked.
+    blocked: Arc<AtomicU64>,
     /// Read cursor inside `decoded`, in frames at the device rate.
     at: usize,
     /// Frames handed to the ring in total (for the position read-out).
@@ -340,9 +358,14 @@ impl Feeder {
         self.writer.close();
         self.writer.reopen();
         if let Ok(mut core) = self.core.lock() {
+            // Drop what the old track left in the ring, otherwise a manual
+            // "next" keeps playing its tail for a second before the new track
+            // is heard on top of it.
+            core.reader.clear();
             core.reset();
             core.set_active(true);
         }
+        self.prefetch = None;
         self.playing = true;
     }
 
@@ -351,26 +374,20 @@ impl Feeder {
             return self.decoded.is_some();
         }
         let index = self.order[self.cursor_in_order];
+        self.collect_prefetch();
+        // The normal case: the next track was decoded while the last one played.
+        if let Some((i, d)) = self.pending.take()
+            && i == index
+        {
+            return self.adopt(index, d);
+        }
         let path = self.tracks[index].path.clone();
         self.set_decoding(true);
         let started = Instant::now();
         match decode::decode(&path, self.rate as u32) {
             Ok(d) => {
-                let secs = d.frames as f64 / self.rate;
-                self.tracks[index].fill_tags(&d);
-                self.tracks[index].duration = secs;
-                self.decoded = Some(Arc::new(d));
-                self.at = 0;
-                self.written = 0;
-                self.writer.close();
-                self.writer.reopen();
-                if let Ok(mut core) = self.core.lock() {
-                    core.reset();
-                    core.set_active(true);
-                }
-                self.push_event(PlayerEvent::TrackStarted(index));
                 let _ = started;
-                true
+                self.adopt(index, Arc::new(d))
             }
             Err(e) => {
                 let msg = e.to_string();
@@ -379,6 +396,84 @@ impl Feeder {
                 self.advance(true);
                 false
             }
+        }
+    }
+
+    /// Take ownership of a decoded track and start feeding it.
+    fn adopt(&mut self, index: usize, d: Arc<Decoded>) -> bool {
+        self.tracks[index].fill_tags(&d);
+        self.tracks[index].duration = d.frames as f64 / self.rate;
+        self.decoded = Some(d);
+        self.at = 0;
+        self.written = 0;
+        self.writer.close();
+        self.writer.reopen();
+        if let Ok(mut core) = self.core.lock() {
+            core.reader.clear();
+            core.reset();
+            core.set_active(true);
+        }
+        self.push_event(PlayerEvent::TrackStarted(index));
+        true
+    }
+
+    /// Ask a helper thread to decode the track that comes after this one, so the
+    /// transition is not a gap.  One helper at a time: decoding is I/O bound and
+    /// two of them only steal each other's cache.
+    fn prefetch_next(&mut self) {
+        if self.prefetch.is_some() || self.order.is_empty() {
+            return;
+        }
+        let Some(next) = self.next_order() else {
+            return;
+        };
+        let index = self.order[next];
+        if self.pending.as_ref().is_some_and(|(i, _)| *i == index) {
+            return;
+        }
+        let path = self.tracks[index].path.clone();
+        let rate = self.rate as u32;
+        let (tx, rx) = channel::<Arc<Decoded>>();
+        let spawned = std::thread::Builder::new()
+            .name("nm-prefetch".into())
+            .spawn(move || {
+                if let Ok(d) = decode::decode(&path, rate) {
+                    let _ = tx.send(Arc::new(d));
+                }
+            });
+        if spawned.is_ok() {
+            // Nobody joins this one: it hands its result over the channel and is
+            // done with it.  Dropping the handle detaches it.
+            self.prefetch = Some((index, rx));
+        }
+    }
+
+    /// Order position of the track that comes next, or `None` at the end.
+    fn next_order(&self) -> Option<usize> {
+        let next = self.cursor_in_order + 1;
+        if next < self.order.len() {
+            Some(next)
+        } else if self.repeat == Repeat::All && !self.order.is_empty() {
+            Some(0)
+        } else {
+            None
+        }
+    }
+
+    /// Pick up a finished prefetch (non-blocking).
+    fn collect_prefetch(&mut self) {
+        let Some((index, rx)) = &self.prefetch else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(d) => {
+                if d.rate == self.rate as u32 {
+                    self.pending = Some((*index, d));
+                }
+                self.prefetch = None;
+            }
+            Err(TryRecvError::Disconnected) => self.prefetch = None,
+            Err(TryRecvError::Empty) => {}
         }
     }
 
@@ -415,6 +510,8 @@ impl Feeder {
             let index = self.order[self.cursor_in_order];
             self.push_event(PlayerEvent::TrackFinished(index));
             self.advance(true);
+        } else {
+            self.prefetch_next();
         }
         self.set_decoding(false);
     }
@@ -496,6 +593,7 @@ impl Feeder {
                 .missing_frames
                 .load(std::sync::atomic::Ordering::Relaxed);
         }
+        st.blocked = self.blocked.load(Ordering::Relaxed);
     }
 }
 
@@ -519,6 +617,9 @@ pub struct Output {
     /// `None` = system default device.
     pub device_id: Option<String>,
     pub rate: u32,
+    /// Hardware period in milliseconds (`0` = [`crate::audio::device::DEFAULT_BUFFER_MS`]).  Bigger is
+    /// safer against dropouts, more latency.
+    pub buffer_ms: u32,
     /// Run everything but the sound card: the audio is decoded and filtered,
     /// then consumed by a clock.  Used by `--no-sound` and by the tests.
     pub silent: bool,
@@ -529,6 +630,7 @@ impl Default for Output {
         Output {
             device_id: None,
             rate: 48000,
+            buffer_ms: 0,
             silent: std::env::var("NM_NO_SOUND").is_ok(),
         }
     }
@@ -594,59 +696,94 @@ impl Player {
         let build = move |channels: usize, rate: f64, reader: Reader| {
             let mut engine = crate::dsp::EqEngine::new(rate, channels);
             // The new core starts flat: put the stored filters back in, or the
-            // EQ would silently be off after every device change.
+            // EQ would silently be off after every device change.  A band whose
+            // frequency the new rate cannot represent is pulled down to the
+            // limit instead of being dropped — the mirror in `Shared` is updated
+            // with what was actually built, so plot and sound stay the same.
+            let limit = engine.freq_limit();
             for (i, b) in bands.iter().enumerate() {
-                let _ = engine.set_band(i, b);
+                let mut b = *b;
+                b.freq = b.freq.clamp(10.0, limit);
+                let _ = engine.set_band(i, &b);
             }
             engine.set_bypass(bypass);
             let mut pump = crate::dsp::pump::Pump::new(rate);
             pump.set_gain(volume);
             pump.set_knee(knee);
-            pump.set_probe(probe.freq, probe.level_db);
-            if !probe.enabled {
-                pump.probe_off();
-            }
-            AudioCore::new(engine, pump, reader, channels, rate)
+            let mut core = AudioCore::new(engine, pump, reader, channels, rate);
+            // Through AudioCore, not straight into the pump: the tone's level is
+            // measured behind the filters, so the chain has to be folded in.
+            core.set_probe(probe);
+            core
         };
-        let (sink, writer, core, rate, channels, device_name) = if self.output.silent {
-            let rate = self.output.rate as f64;
-            let channels = 2usize;
-            let cap = (rate * DEFAULT_TARGET_FILL_SEC * 4.0).max(4096.0) as usize;
-            let (writer, reader) = ring(cap, channels);
-            let core = Arc::new(Mutex::new(build(channels, rate, reader)));
-            (
-                None,
-                writer,
-                core,
-                rate,
-                channels,
-                "silent (no sound card)".to_string(),
-            )
-        } else {
-            match Sink::open(self.output.device_id.as_deref(), self.output.rate, build) {
-                Ok((sink, writer)) => {
-                    let core = Arc::clone(&sink.core);
-                    let name = sink.device_name.clone();
-                    let rate = sink.sample_rate;
-                    let channels = sink.channels;
-                    (Some(sink), writer, core, rate, channels, name)
-                }
-                Err(e) => {
-                    self.last_error = format!("cannot open output: {e}");
-                    if let Ok(mut s) = self.shared.lock() {
-                        s.status.last_error = self.last_error.clone();
-                        s.status.device = format!("no output ({e})");
+        let (sink, writer, core, rate, channels, device_name, blocked, buffer_ms) =
+            if self.output.silent {
+                let rate = self.output.rate as f64;
+                let channels = 2usize;
+                let cap = (rate * DEFAULT_TARGET_FILL_SEC * 4.0).max(4096.0) as usize;
+                let (writer, reader) = ring(cap, channels);
+                let core = Arc::new(Mutex::new(build(channels, rate, reader)));
+                (
+                    None,
+                    writer,
+                    core,
+                    rate,
+                    channels,
+                    "silent (no sound card)".to_string(),
+                    Arc::new(AtomicU64::new(0)),
+                    0.0,
+                )
+            } else {
+                match Sink::open(
+                    self.output.device_id.as_deref(),
+                    self.output.rate,
+                    self.output.buffer_ms,
+                    build,
+                ) {
+                    Ok((sink, writer)) => {
+                        let core = Arc::clone(&sink.core);
+                        let name = sink.device_name.clone();
+                        let rate = sink.sample_rate;
+                        let channels = sink.channels;
+                        let blocked = Arc::clone(&sink.blocked);
+                        let buffer_ms = sink.buffer_frames as f64 * 1000.0 / rate.max(1.0);
+                        (
+                            Some(sink), writer, core, rate, channels, name, blocked, buffer_ms,
+                        )
                     }
-                    return false;
+                    Err(e) => {
+                        self.last_error = format!("cannot open output: {e}");
+                        if let Ok(mut s) = self.shared.lock() {
+                            s.status.last_error = self.last_error.clone();
+                            s.status.device = format!("no output ({e})");
+                        }
+                        return false;
+                    }
                 }
-            }
-        };
+            };
         self.last_error.clear();
         let capacity = writer.capacity();
+        // What the engine actually accepted may differ from what the user set
+        // (a 16 kHz filter does not exist at an 8 kHz output), and the probe
+        // frequency has to stay below the new Nyquist as well.
+        let fitted = core
+            .lock()
+            .map(|c| c.engine.bands())
+            .unwrap_or_else(|_| self.bands());
+        let limit = crate::dsp::pump::probe_limit(rate);
+        self.probe = self.probe.clamped_to(limit);
         {
             let mut s = self.shared.lock().unwrap();
+            if s.bands != fitted {
+                s.events.push_back(PlayerEvent::Notice(format!(
+                    "filter frequencies adapted to {:.0} Hz output",
+                    rate
+                )));
+                s.bands = fitted;
+            }
             s.status.sample_rate = rate;
             s.status.device = device_name.clone();
+            s.status.buffer_ms = buffer_ms;
             s.status.last_error.clear();
         }
         let (tx, rx) = channel::<Cmd>();
@@ -660,6 +797,9 @@ impl Player {
             order: Vec::new(),
             cursor_in_order: 0,
             decoded: None,
+            pending: None,
+            prefetch: None,
+            blocked,
             at: 0,
             written: 0,
             capacity,
@@ -910,7 +1050,7 @@ impl Player {
         if let Ok(mut s) = self.shared.lock() {
             s.bands[index] = *band;
         }
-        match self.with_core(|c| c.engine.set_band(index, band)) {
+        match self.with_core(|c| c.set_band(index, band)) {
             Some(result) => result,
             None => Ok(()),
         }
@@ -935,8 +1075,15 @@ impl Player {
             s.bypass = on;
         }
         self.with_core(|c| {
-            c.engine.set_bypass(on);
+            c.set_bypass(on);
         });
+    }
+
+    /// Biggest boost the filters ask for anywhere in the audio band.  Above a
+    /// few dB the level stage starts folding the peaks, which is what a
+    /// "crackling" sound usually is.
+    pub fn peak_boost_db(&self) -> f64 {
+        self.with_core(|c| c.peak_boost_db()).unwrap_or(0.0)
     }
 
     pub fn bypass(&self) -> bool {
@@ -976,16 +1123,30 @@ impl Player {
     }
 
     pub fn set_probe(&mut self, settings: ProbeSettings) {
-        self.probe = settings.clamped();
-        self.with_core(|c| {
-            if self.probe.enabled {
-                c.pump.set_probe(self.probe.freq, self.probe.level_db);
-            } else {
-                c.pump.probe_off();
-            }
-        });
+        self.probe = settings.clamped_to(self.probe_limit());
+        let p = self.probe;
+        self.with_core(|c| c.set_probe(p));
     }
 
+    /// Highest probe frequency the current output can render without aliasing.
+    pub fn probe_limit(&self) -> f64 {
+        self.with_core(|c| c.pump.probe_limit()).unwrap_or_else(|| {
+            crate::dsp::pump::probe_limit(self.output.rate as f64)
+        })
+    }
+
+    /// Move the probe by whole octaves relative to the frequency it has now —
+    /// the "octave up / octave down" buttons.  The output does the arithmetic
+    /// because only it knows its own Nyquist limit and what the filters are
+    /// doing to the tone right now.
+    pub fn probe_octave(&mut self, octaves: i32) {
+        self.with_core(|c| c.probe_octave(octaves));
+        if let Some(p) = self.with_core(|c| c.pump.probe()) {
+            self.probe = p;
+        }
+    }
+
+    /// The probe as it is set, always clamped to what the output can do.
     pub fn probe(&self) -> ProbeSettings {
         self.probe
     }
@@ -993,8 +1154,15 @@ impl Player {
     /// Apply a whole preset (bands, volume, knee, probe).
     pub fn apply_preset(&mut self, preset: &Preset) -> Result<(), crate::dsp::EqError> {
         let bands = preset.band_array();
+        let limit = self
+            .with_core(|c| c.engine.freq_limit())
+            .unwrap_or(22050.0);
         for (i, b) in bands.iter().enumerate() {
-            self.set_band(i, b)?;
+            // A preset written at 48 kHz may contain frequencies an 8 kHz output
+            // cannot represent; move them to the limit instead of failing.
+            let mut b = *b;
+            b.freq = b.freq.clamp(10.0, limit);
+            self.set_band(i, &b)?;
         }
         if let Some(v) = preset.volume {
             self.set_volume(v);

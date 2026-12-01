@@ -6,12 +6,14 @@
 //!
 //! 1. take frames from a lock-free ring buffer (silence when it runs dry, which
 //!    is counted as an underrun),
-//! 2. run the three-band filter chain,
-//! 3. apply volume, soft clipping and the probe tone.
+//! 2. run the six-band filter chain (skipped while nothing plays),
+//! 3. apply volume, soft clipping and the probe tone — the last two always, so
+//!    the probe works while the player is stopped.
 //!
-//! It never decodes, never allocates and never takes a lock the GUI holds for
-//! long — the GUI locks the core only to hand over coefficients or settings,
-//! which is microseconds and only happens when the user touches something.
+//! It never decodes, never allocates and never blocks: the callback uses
+//! `try_lock`, and if the GUI happens to hold the lock it emits silence and
+//! counts the event (`blocked`) instead of waiting — waiting is what would turn
+//! a GUI hiccup into an audible dropout.
 
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
@@ -24,11 +26,27 @@ use thiserror::Error;
 
 use crate::audio::ring::{Reader, Writer, ring};
 use crate::dsp::EqEngine;
-use crate::dsp::pump::Pump;
+use crate::dsp::pump::{ProbeSettings, Pump};
+use crate::dsp::{Band, EqError};
 use crate::player::DEFAULT_TARGET_FILL_SEC;
 
 /// Sample rates the device menu offers.
 pub const OFFERED_RATES: [u32; 4] = [44100, 48000, 88200, 96000];
+
+/// Hardware period the callback asks for, in milliseconds, when the user did not
+/// pick one.
+///
+/// The old code asked for the *smallest* period the driver advertises, which on
+/// PipeWire/Pulse is around 64 frames — under 1.5 ms, i.e. some 750 callbacks a
+/// second, each with a deadline tighter than a scheduler quantum.  Every GUI
+/// repaint, page fault or busy core then costs a period, and the resulting
+/// dropout happens in the sound server, where this program cannot even see it.
+/// 20 ms is inaudible as latency for a player and gives the callback a hundred
+/// times more slack.
+pub const DEFAULT_BUFFER_MS: u32 = 20;
+/// Bounds of the menu a user can pick from (and of `--buffer-ms`).
+pub const MIN_BUFFER_MS: u32 = 2;
+pub const MAX_BUFFER_MS: u32 = 200;
 
 #[derive(Debug, Error)]
 pub enum AudioError {
@@ -191,6 +209,9 @@ pub struct AudioCore {
     pub sample_rate: f64,
     pub underruns: AtomicU64,
     pub missing_frames: AtomicU64,
+    /// Frames handed to the sound card since the last reset: the yardstick for
+    /// telling a cold start from a dropout.
+    pub delivered: AtomicU64,
     /// Cleared when the stream should emit silence.
     pub active: AtomicBool,
 }
@@ -205,6 +226,7 @@ impl AudioCore {
             sample_rate: rate,
             underruns: AtomicU64::new(0),
             missing_frames: AtomicU64::new(0),
+            delivered: AtomicU64::new(0),
             active: AtomicBool::new(true),
         }
     }
@@ -217,27 +239,71 @@ impl AudioCore {
     pub fn reset(&mut self) {
         self.engine.reset();
         self.pump.reset();
+        self.delivered.store(0, Ordering::Relaxed);
+    }
+
+    /// Change one band of the live filter chain.
+    pub fn set_band(&mut self, index: usize, band: &Band) -> Result<(), EqError> {
+        self.engine.set_band(index, band)
+    }
+
+    pub fn set_bypass(&mut self, on: bool) -> bool {
+        self.engine.set_bypass(on)
+    }
+
+    /// The probe tone.  It is mixed in behind the filters, so its level is what
+    /// the user set and a notch at its own frequency still leaves it audible.
+    pub fn set_probe(&mut self, settings: ProbeSettings) {
+        self.pump.set_probe(settings.freq, settings.level_db);
+        if !settings.enabled {
+            self.pump.probe_off();
+        }
+    }
+
+    /// Move the tone by whole octaves, relative to where it is now.
+    pub fn probe_octave(&mut self, octaves: i32) {
+        self.pump.shift_probe_octaves(octaves);
+    }
+
+    /// Biggest boost the filter chain asks for anywhere in the audio band — the
+    /// point where the level stage starts grinding.  See [`EqEngine::peak_boost_db`].
+    pub fn peak_boost_db(&self) -> f64 {
+        self.engine.peak_boost_db()
     }
 
     /// One block of audio on its way to the sound card.
+    ///
+    /// `active` only decides whether the *music* flows.  The level stage and the
+    /// probe always run, which is what makes the probe work while nothing is
+    /// playing.
     pub fn render(&mut self, out: &mut [f32], frames: usize) {
         let nch = self.channels;
         let want = frames.min(out.len() / nch);
-        let got = self.reader.read(out, want);
-        if got < want {
-            self.missing_frames
-                .fetch_add((want - got) as u64, Ordering::Relaxed);
-            // Only count a real dropout once audio has started flowing; the
-            // first blocks after start-up and after a track change are always
-            // short and would otherwise look like dropouts.
-            if got > 0 {
-                self.underruns.fetch_add(1, Ordering::Relaxed);
+        if self.active.load(Ordering::Relaxed) {
+            let got = self.reader.read(out, want);
+            self.delivered.fetch_add(got as u64, Ordering::Relaxed);
+            if got < want {
+                self.missing_frames
+                    .fetch_add((want - got) as u64, Ordering::Relaxed);
+                // A short block is a dropout once audio has been flowing.  The
+                // old rule — count only blocks that were partly filled — hid
+                // precisely the gaps people heard: a block that found the buffer
+                // completely empty is the loudest kind of hole and was never
+                // reported.  The empty blocks before the first samples arrive
+                // (start-up, seek, track change) stay uncounted.
+                if self.delivered.load(Ordering::Relaxed) >= (want * 2) as u64 {
+                    self.underruns.fetch_add(1, Ordering::Relaxed);
+                }
+                for v in out[got * nch..want * nch].iter_mut() {
+                    *v = 0.0;
+                }
             }
-            for v in out[got * nch..want * nch].iter_mut() {
+            self.engine.process(&mut out[..want * nch], want);
+        } else {
+            for v in out[..want * nch].iter_mut() {
                 *v = 0.0;
             }
         }
-        self.engine.process(&mut out[..want * nch], want);
         self.pump.process(&mut out[..want * nch], want);
         for v in out[want * nch..].iter_mut() {
             *v = 0.0;
@@ -253,6 +319,10 @@ pub struct Sink {
     pub sample_rate: f64,
     pub channels: usize,
     pub buffer_frames: usize,
+    /// Callbacks that found the lock held and emitted silence instead of
+    /// waiting.  Lives outside the mutex because that is exactly when it is
+    /// incremented.
+    pub blocked: Arc<AtomicU64>,
 }
 
 /// Pick a stream configuration: prefer the requested rate, two channels and
@@ -299,12 +369,24 @@ fn choose_config(
         })
 }
 
-/// Small hardware buffer: the ring in front of it already absorbs scheduler
-/// jitter, and a big card buffer would only add latency.
-fn buffer_for(supported: &SupportedBufferSize) -> BufferSize {
+/// Hardware buffer size for one callback.
+///
+/// `buffer_ms == 0` means "use [`DEFAULT_BUFFER_MS`]".  The requested period is
+/// clamped into what the driver allows; drivers that only tell us "unknown" get
+/// their own default, which they know best.
+fn buffer_for(supported: &SupportedBufferSize, rate: u32, buffer_ms: u32) -> BufferSize {
+    let ms = if buffer_ms == 0 {
+        DEFAULT_BUFFER_MS
+    } else {
+        buffer_ms.clamp(MIN_BUFFER_MS, MAX_BUFFER_MS)
+    };
+    let want = ((rate as u64 * ms as u64 / 1000).max(64)) as u32;
     match supported {
         SupportedBufferSize::Range { min, max } => {
-            BufferSize::Fixed((*min).clamp(64, 1024).min(*max))
+            if *max == 0 {
+                return BufferSize::Default;
+            }
+            BufferSize::Fixed(want.clamp(*min, *max))
         }
         SupportedBufferSize::Unknown => BufferSize::Default,
     }
@@ -318,6 +400,7 @@ impl Sink {
     pub fn open<F>(
         device_id: Option<&str>,
         wanted_rate: u32,
+        buffer_ms: u32,
         build: F,
     ) -> Result<(Sink, Writer), AudioError>
     where
@@ -376,18 +459,19 @@ impl Sink {
             }
         };
         if let Ok(cfg) = device.default_output_config() {
-            config.buffer_size = buffer_for(cfg.buffer_size());
+            config.buffer_size = buffer_for(cfg.buffer_size(), config.sample_rate, buffer_ms);
         }
         let rate = config.sample_rate;
         let channels = config.channels.max(1);
 
         let cap_frames = (rate as f64 * DEFAULT_TARGET_FILL_SEC * 4.0).max(4096.0) as usize;
         let (writer, reader) = ring(cap_frames, channels as usize);
+        let blocked = Arc::new(AtomicU64::new(0));
         let core = Arc::new(Mutex::new(build(channels as usize, rate as f64, reader)));
 
         let stream = match format {
-            SampleFormat::F32 => build_f32(&device, &config, Arc::clone(&core)),
-            SampleFormat::I16 => build_i16(&device, &config, Arc::clone(&core)),
+            SampleFormat::F32 => build_f32(&device, &config, Arc::clone(&core), &blocked),
+            SampleFormat::I16 => build_i16(&device, &config, Arc::clone(&core), &blocked),
             other => Err(AudioError::Build {
                 device: device_name.clone(),
                 why: format!("unsupported sample format {other:?}"),
@@ -407,6 +491,7 @@ impl Sink {
                 sample_rate: rate as f64,
                 channels: channels as usize,
                 buffer_frames,
+                blocked,
             },
             writer,
         ))
@@ -435,20 +520,28 @@ fn build_f32(
     device: &Device,
     config: &StreamConfig,
     core: Arc<Mutex<AudioCore>>,
+    blocked: &Arc<AtomicU64>,
 ) -> Result<Stream, AudioError> {
     let name = describe(device).0;
+    let blocked_cb = Arc::clone(blocked);
     device
         .build_output_stream(
             *config,
             move |data: &mut [f32], _info| {
-                if let Ok(mut g) = core.lock() {
-                    if !g.active.load(Ordering::Relaxed) {
+                // try_lock, never lock: if the GUI happens to hold the core at
+                // this exact moment, silence for one period is far better than
+                // blocking a real-time thread — and far better than leaving
+                // `data` untouched, which would replay the previous period.
+                match core.try_lock() {
+                    Ok(mut g) => {
+                        let frames = data.len() / g.channels.max(1);
                         data.fill(0.0);
-                        return;
+                        g.render(data, frames);
                     }
-                    let frames = data.len() / g.channels.max(1);
-                    data.fill(0.0);
-                    g.render(data, frames);
+                    Err(_) => {
+                        data.fill(0.0);
+                        blocked_cb.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             },
             move |e| {
@@ -468,24 +561,30 @@ fn build_i16(
     device: &Device,
     config: &StreamConfig,
     core: Arc<Mutex<AudioCore>>,
+    blocked: &Arc<AtomicU64>,
 ) -> Result<Stream, AudioError> {
     let name = describe(device).0;
+    let blocked_cb = Arc::clone(blocked);
     let mut scratch: Vec<f32> = Vec::new();
     device
         .build_output_stream(
             *config,
             move |data: &mut [i16], _info| {
-                let nch = core.lock().map(|g| g.channels).unwrap_or(2);
-                let frames = data.len() / nch.max(1);
-                scratch.clear();
-                scratch.resize(frames * nch, 0.0);
-                if let Ok(mut g) = core.lock() {
-                    if g.active.load(Ordering::Relaxed) {
+                match core.try_lock() {
+                    Ok(mut g) => {
+                        let nch = g.channels.max(1);
+                        let frames = data.len() / nch;
+                        scratch.clear();
+                        scratch.resize(frames * nch, 0.0);
                         g.render(&mut scratch, frames);
+                        for (d, s) in data.iter_mut().zip(scratch.iter()) {
+                            *d = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+                        }
                     }
-                }
-                for (d, s) in data.iter_mut().zip(scratch.iter()) {
-                    *d = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+                    Err(_) => {
+                        data.fill(0);
+                        blocked_cb.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
             },
             move |e| {

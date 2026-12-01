@@ -33,12 +33,33 @@ pub const MIN_WINDOW: [f32; 2] = [520.0, 400.0];
 
 /// Whether the three filter panels have to give up their sliders and hints.
 ///
-/// Each panel needs about 215 px to show a logarithmic frequency slider plus a
-/// Q slider plus the bandwidth readout; below that the widgets would be squeezed
-/// to nothing useful, so the numeric fields carry on alone.  `sliders_on` is the
-/// user's switch in the View menu.
+/// Width one filter panel needs to show its sliders and readouts usefully.
+pub const FILTER_PANEL_MIN_PX: f32 = 185.0;
+
+/// Reference: three panels side by side is what a normal window has to offer; if
+/// even that does not fit, the panels lose their sliders and are stacked two per
+/// row.
+pub const FILTER_COLUMNS: usize = 3;
+
+/// How many filter panels fit side by side; the rest wrap into more rows below.
+pub fn filters_per_row(available_width: f32, sliders_on: bool) -> usize {
+    if filters_narrow(available_width, sliders_on) {
+        2
+    } else if available_width >= FILTER_COLUMNS as f32 * 410.0 {
+        crate::dsp::N_BANDS
+    } else {
+        FILTER_COLUMNS
+    }
+}
+
+/// True when the panels are too thin for their sliders, so the numeric fields
+/// have to carry everything alone.  `sliders_on` is the user's switch in the
+/// View menu.
 pub fn filters_narrow(available_width: f32, sliders_on: bool) -> bool {
-    !sliders_on || available_width / (crate::dsp::N_BANDS as f32) < 185.0
+    if !sliders_on {
+        return true;
+    }
+    available_width / (FILTER_COLUMNS as f32) < FILTER_PANEL_MIN_PX
 }
 
 // --------------------------------------------------------------- settings ---
@@ -59,6 +80,8 @@ pub struct Settings {
     pub show_playlist: bool,
     /// Show sliders in the filter panels; off automatically when narrow.
     pub sliders: bool,
+    /// Hardware period in milliseconds (`0` = the program's choice).
+    pub buffer_ms: u32,
 }
 
 impl Default for Settings {
@@ -73,6 +96,7 @@ impl Default for Settings {
             preset: String::new(),
             show_playlist: true,
             sliders: true,
+            buffer_ms: 0,
         }
     }
 }
@@ -187,6 +211,11 @@ impl App {
         } else {
             settings.rate = output.rate;
         }
+        if output.buffer_ms == 0 {
+            output.buffer_ms = settings.buffer_ms;
+        } else {
+            settings.buffer_ms = output.buffer_ms;
+        }
         output.silent = no_sound;
 
         let player = Player::with_output(output);
@@ -217,7 +246,7 @@ impl App {
         let mut app = App {
             player,
             status: Status::default(),
-            bands: [Band::default(), Band::default(), Band::default()],
+            bands: [Band::off(); crate::dsp::N_BANDS],
             selected: 0,
             drag: None,
             tracks: Vec::new(),
@@ -376,6 +405,7 @@ impl App {
         presets::save_last_settings(&self.player.current_state());
         self.settings.device_id = self.player.output().device_id.clone();
         self.settings.rate = self.player.output().rate;
+        self.settings.buffer_ms = self.player.output().buffer_ms;
         self.settings.volume = self.player.volume();
         self.settings.knee = self.player.knee();
         write_settings(&self.settings);
@@ -421,6 +451,7 @@ impl App {
                 PlayerEvent::TrackFinished(_) | PlayerEvent::Idle => {}
                 PlayerEvent::Stopped => {}
                 PlayerEvent::Error(text) => self.error = Some(text),
+                PlayerEvent::Notice(text) => self.flash(&text),
             }
         }
         if self.last_poll.elapsed() > Duration::from_millis(4000) {
@@ -615,11 +646,21 @@ impl App {
             }
         } else if pressed(Key::Home, false, false, false) {
             self.player.seek(0.0);
+        } else if pressed(Key::OpenBracket, false, false, false) {
+            self.player.probe_octave(-1);
+            self.touch();
+        } else if pressed(Key::CloseBracket, false, false, false) {
+            self.player.probe_octave(1);
+            self.touch();
         } else {
-            for (n, key) in [0usize, 1, 2]
-                .into_iter()
-                .zip([Key::Num1, Key::Num2, Key::Num3])
-            {
+            for (n, key) in (0..crate::dsp::N_BANDS).zip([
+                Key::Num1,
+                Key::Num2,
+                Key::Num3,
+                Key::Num4,
+                Key::Num5,
+                Key::Num6,
+            ]) {
                 if pressed(key, false, false, false) {
                     self.selected = n;
                 }
@@ -840,7 +881,7 @@ playlist and curve to move it, and pull the window's edge to resize.",
             });
 
             ui.menu_button("Audio", |ui| {
-                let cur = self.player.output();
+                let cur = self.player.output().clone();
                 let cur_id = cur.device_id.clone();
                 let cur_rate = cur.rate;
                 let devices = self.devices.clone();
@@ -850,6 +891,7 @@ playlist and curve to move it, and pull the window's edge to resize.",
                 }
                 let mut pick: Option<Option<String>> = None;
                 let mut rate: Option<u32> = None;
+                let mut buffer: Option<u32> = None;
                 for d in &devices {
                     let mark = if d.id == cur_id.clone().unwrap_or_default()
                         || (cur_id.is_none() && d.is_default)
@@ -876,6 +918,24 @@ playlist and curve to move it, and pull the window's edge to resize.",
                     }
                 }
                 ui.separator();
+                // The size of one callback.  The sound card asks for audio on
+                // this beat; if the program cannot deliver in time the audio
+                // breaks, so a bigger period buys robustness and costs latency.
+                ui.label("Audio buffer")
+                    .on_hover_text("One hardware period: how much audio the sound card asks for at a time.\nBigger survives a busy machine; smaller reacts sooner to the knobs.");
+                let cur_buf = cur.buffer_ms;
+                for b in [0, 5, 10, 20, 40, 80] {
+                    let mark = if b == cur_buf { "*" } else { " " };
+                    let label = if b == 0 {
+                        format!("{mark} automatic ({} ms)", crate::audio::device::DEFAULT_BUFFER_MS)
+                    } else {
+                        format!("{mark} {b} ms")
+                    };
+                    if ui.button(label).clicked() {
+                        buffer = Some(b);
+                    }
+                }
+                ui.separator();
                 ui.label(format!("backend: {}", Player::backend()));
                 ui.label(format!("running at: {:.0} Hz", self.status.sample_rate));
                 if let Some(id) = pick {
@@ -895,6 +955,22 @@ playlist and curve to move it, and pull the window's edge to resize.",
                         self.error = Some(e);
                     } else {
                         self.touch();
+                    }
+                    ui.close();
+                }
+                if let Some(b) = buffer {
+                    let mut out = self.player.output().clone();
+                    out.buffer_ms = b;
+                    if let Err(e) = self.player.set_output(out) {
+                        self.error = Some(e);
+                    } else {
+                        self.touch();
+                        let text = if b == 0 {
+                            "audio buffer: automatic".to_string()
+                        } else {
+                            format!("audio buffer: {b} ms")
+                        };
+                        self.flash(&text);
                     }
                     ui.close();
                 }
@@ -1107,15 +1183,20 @@ playlist and curve to move it, and pull the window's edge to resize.",
         // ("Bell (soften or boost a band)" = 190 px), which pushed the third
         // frame out of the window.
         let combo_w = if narrow { 72.0 } else { 100.0 };
-        // Two rows when three columns would be too narrow: at 115 px a filter
-        // does nothing but stack widgets on top of each other.
-        let per_row = if narrow { 2 } else { N_BANDS };
+        // Six panels never fit side by side in a small window: the number of
+        // columns comes from the width, the rest wraps into rows below.
+        let per_row = filters_per_row(width, self.settings.sliders);
         let mut slots: Vec<usize> = (0..N_BANDS).collect();
         while !slots.is_empty() {
             let row: Vec<usize> = slots.drain(..per_row.min(slots.len())).collect();
             let count = row.len();
             ui.columns(count, |columns| {
                 for (column, i) in columns.iter_mut().zip(row) {
+                    // A Frame grows to whatever its widest child wants, and a
+                    // ComboBox measures itself against its longest entry.  Both
+                    // would push a column past the window, so every column is
+                    // capped to the width it actually got.
+                    column.set_max_width(column.available_width());
                     let mut band = bands[i];
                     let before = band;
                     egui::Frame::group(column.style())
@@ -1126,6 +1207,7 @@ playlist and curve to move it, and pull the window's edge to resize.",
                         })
                         .inner_margin(if narrow { 6.0 } else { 8.0 })
                         .show(column, |ui| {
+                            
                             ui.horizontal(|ui| {
                                 if ui
                                     .add(egui::Label::new(
@@ -1152,19 +1234,17 @@ playlist and curve to move it, and pull the window's edge to resize.",
                                 .width(combo_w)
                                 .selected_text(kind0.label())
                                 .show_ui(ui, |ui| {
-                                    ui.selectable_value(
-                                        &mut band.kind,
-                                        FilterKind::Notch,
-                                        "Notch (cut out a tone)",
-                                    );
-                                    ui.selectable_value(
-                                        &mut band.kind,
-                                        FilterKind::Bell,
-                                        "Bell (soften or boost a band)",
-                                    );
+                                    // Short names in the list: the button
+                                    // measures itself against its widest entry,
+                                    // and "High shelf (treble up/down)" is wider
+                                    // than the whole panel in a small window.
+                                    for k in FilterKind::ALL {
+                                        let on = ui.selectable_value(&mut band.kind, k, k.label());
+                                        on.on_hover_text(k.hint());
+                                    }
                                 });
 
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label("freq");
                                 ui.add(
                                     egui::DragValue::new(&mut band.freq)
@@ -1175,6 +1255,25 @@ playlist and curve to move it, and pull the window's edge to resize.",
                                         .range(1.0..=limit),
                                 )
                                 .on_hover_text("drag, or type a value\nhold Alt for 0.01 Hz steps");
+                                // Whole octaves, always relative to the frequency
+                                // the band has right now: the quick way to walk a
+                                // rumble from 100 Hz to 50 or a hum from 50 up to 400.
+                                for oct in [-1, 1] {
+                                    let next =
+                                        crate::dsp::pump::octave(band.freq, oct, limit);
+                                    let text = if oct < 0 { "÷2" } else { "×2" };
+                                    if ui
+                                        .button(text)
+                                        .on_hover_text(format!(
+                                            "one octave {} → {} Hz",
+                                            if oct < 0 { "down" } else { "up" },
+                                            next.round()
+                                        ))
+                                        .clicked()
+                                    {
+                                        band.freq = next;
+                                    }
+                                }
                             });
                             if !narrow {
                                 ui.add(
@@ -1207,7 +1306,7 @@ playlist and curve to move it, and pull the window's edge to resize.",
                                 ui.add(egui::Slider::new(&mut band.q, 0.05..=48.0));
                             }
 
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label("order");
                                 egui::ComboBox::from_id_salt(("order", i))
                                     .width(combo_w)
@@ -1222,21 +1321,24 @@ playlist and curve to move it, and pull the window's edge to resize.",
                                         }
                                     });
                             });
-                            let hint = if band.kind == FilterKind::Bell {
-                                "bell: gain sets the level, order the width"
-                            } else {
-                                "notch: order sets the depth"
+                            let hint = match band.kind {
+                                FilterKind::Notch => "notch: order sets the depth",
+                                FilterKind::Bell => "bell: gain sets the level, order the width",
+                                FilterKind::LowShelf => "shelf: gain tilts everything below",
+                                FilterKind::HighShelf => "shelf: gain tilts everything above",
+                                FilterKind::LowCut => "low cut: rolls off below this freq",
+                                FilterKind::HighCut => "high cut: rolls off above this freq",
                             };
                             if !narrow {
                                 ui.label(RichText::new(hint).weak().size(11.0));
                             }
 
-                            let bell = band.kind == FilterKind::Bell;
+                            let bell = band.kind.uses_gain();
                             ui.add_enabled_ui(bell, |ui| {
                                 if narrow {
                                     // A slider this thin cannot be set to a tenth of a
                                     // dB, so the number takes over.
-                                    ui.horizontal(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
                                         ui.label("gain");
                                         ui.add(
                                             egui::DragValue::new(&mut band.gain_db)
@@ -1260,6 +1362,16 @@ playlist and curve to move it, and pull the window's edge to resize.",
                     }
                 }
             });
+        }
+        let boost = self.player.peak_boost_db();
+        if boost > 6.0 {
+            ui.label(
+                RichText::new(format!(
+                    "the filters ask for +{boost:.1} dB: peaks will be folded by the level stage — that is the crackling sound.  Take the gain back or use the cuts."
+                ))
+                .weak()
+                .color(Color32::from_rgb(240, 190, 110)),
+            );
         }
         for (i, band) in events {
             self.apply_band(i, band);
@@ -1292,8 +1404,11 @@ playlist and curve to move it, and pull the window's edge to resize.",
                     }
                 });
             });
+            let limit = self.player.probe_limit();
             ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut probe.enabled, "on");
+                ui.checkbox(&mut probe.enabled, "on").on_hover_text(
+                    "independent of the player: the tone works while the music is stopped, paused or playing, and it runs past all six filters",
+                );
                 let alt = ui.input(|i| i.modifiers.alt);
                 let fine = if alt { 0.01 } else { 1.0 };
                 ui.add(
@@ -1302,10 +1417,14 @@ playlist and curve to move it, and pull the window's edge to resize.",
                         .suffix(" Hz")
                         .min_decimals(2)
                         .max_decimals(2)
-                        .range(20.0..=20000.0),
-                );
+                        .range(1.0..=limit),
+                )
+                .on_hover_text(format!(
+                    "up to {:.0} Hz at this output rate: higher than that, the sound card would turn the tone into a different one",
+                    limit
+                ));
                 if !tight {
-                    ui.add(egui::Slider::new(&mut probe.freq, 20.0..=20000.0).logarithmic(true));
+                    ui.add(egui::Slider::new(&mut probe.freq, 20.0..=limit).logarithmic(true));
                 }
                 ui.add(
                     egui::Slider::new(&mut probe.level_db, -60.0..=0.0)
@@ -1313,9 +1432,53 @@ playlist and curve to move it, and pull the window's edge to resize.",
                         .suffix(" dBFS"),
                 );
             });
+            // Own row: the octave buttons plus the range they cover.  A row of
+            // five widgets is wider than a narrow window is tall.
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("octaves").weak().size(11.0));
+                // Whole octaves, always relative to the frequency the tone has
+                // right now — the quick way to walk a hum up and down its harmonics.
+                for oct in [-1, 1] {
+                    let next = crate::dsp::pump::octave(probe.freq.max(1.0), oct, limit);
+                    if ui
+                        .button(if oct < 0 { "− octave" } else { "+ octave" })
+                        .on_hover_text(format!(
+                            "one octave {} → {} Hz",
+                            if oct < 0 { "down" } else { "up" },
+                            next.round()
+                        ))
+                        .clicked()
+                    {
+                        probe.freq = next;
+                    }
+                }
+            });
+            if probe.enabled {
+                ui.label(
+                    RichText::new(format!(
+                        "{} Hz = {} octaves of {} … {} Hz",
+                        plot::fmt_freq(probe.freq),
+                        3,
+                        plot::fmt_freq(crate::dsp::pump::octave(probe.freq, -3, limit)),
+                        plot::fmt_freq(crate::dsp::pump::octave(probe.freq, 3, limit)),
+                    ))
+                    .weak()
+                    .size(11.0),
+                );
+            } else {
+                ui.label(
+                    RichText::new("the probe is off — press \"on\" to hear it, also with nothing playing")
+                        .weak()
+                        .size(11.0),
+                );
+            }
+            if probe.enabled && probe.level_db <= crate::dsp::pump::MIN_LEVEL_DB {
+                // A level of "silence" would make the tone inaudible.
+                probe.level_db = -18.0;
+            }
             ui.label(
                 RichText::new(
-                    "Turn it on and sweep: the tone gets loudest where your notch has to sit. Then copy it into filter 1 and raise the order until it disappears.",
+                    "Turn it on and sweep: the tone gets loudest where your notch has to sit. Then copy it into a filter and raise the order until it disappears.  The tone is mixed in *after* the filters, so its level is exactly the dBFS you set, a notch can never swallow the tone you are measuring, and it keeps playing while the music is stopped.",
                 )
                 .weak()
                 .size(11.0),
@@ -1385,11 +1548,37 @@ playlist and curve to move it, and pull the window's edge to resize.",
         ui.label(format!(
             "buffer {:.0} ms",
             self.player.fill_seconds() * 1000.0
-        ));
+        ))
+        .on_hover_text(
+            "Audio that is decoded and waiting.  The feeder thread keeps this ring full, so \
+             the sound card never has to wait for the decoder.",
+        );
+        if !tight && st.buffer_ms > 0.0 {
+            ui.label(format!("period {:.0} ms", st.buffer_ms)).on_hover_text(
+                "One hardware period: what the sound card asks for in one callback.  Bigger \
+                 survives a busy machine, smaller reacts sooner to the knobs.  Set it in the \
+                 Audio menu.",
+            );
+        }
         if st.underruns > 0 {
             ui.label(
                 RichText::new(format!("{} dropouts", st.underruns))
                     .color(Color32::from_rgb(250, 190, 90)),
+            )
+            .on_hover_text(
+                "The callback asked for frames the ring no longer had: the decoder was too \
+                 slow, or a track change emptied it while playing.",
+            );
+        }
+        if st.blocked > 0 {
+            ui.label(
+                RichText::new(format!("{} late", st.blocked))
+                    .color(Color32::from_rgb(250, 190, 90)),
+            )
+            .on_hover_text(
+                "Callbacks that found the filters busy and handed over silence instead of \
+                 waiting: the sound card is never blocked, but one period of audio is lost. \
+                 A bigger period in the Audio menu means fewer of these.",
             );
         }
         plot::level_bar(
@@ -1708,7 +1897,8 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("B", "bypass all filters"),
     ("R", "repeat: off / all / one"),
     ("S", "shuffle"),
-    ("1 / 2 / 3", "select filter"),
+    ("1 … 6", "select filter"),
+    ("[ / ]", "probe tone one octave down / up"),
     ("Delete", "remove the selected playlist row"),
     ("Ctrl+O", "add files"),
     ("Ctrl+Q", "quit"),
@@ -1917,8 +2107,14 @@ impl App {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     // Minus the scrollbar, so the narrow/wide decision is made
-                    // against the width the columns really get.
-                    self.band_panels(ui, central_w - 14.0);
+                    // against the width the columns really get.  The same number
+                    // is the hard cap of everything inside: a scroll area that
+                    // does not shrink horizontally takes the width of its
+                    // content, and one over-wide row would push the whole panel
+                    // out of the window.
+                    let inner_w = central_w - 14.0;
+                    ui.set_max_width(inner_w);
+                    self.band_panels(ui, inner_w);
                     ui.separator();
                     self.probe_panel(ui);
                 });

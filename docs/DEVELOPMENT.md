@@ -2,7 +2,7 @@
 
 [← back to the README](../README.md) · [operating manual](USAGE.md)
 
-About 7500 lines of Rust (`src/` 6100, `tests/` 690) plus the shell packaging.  No `unsafe` outside
+About 9800 lines of Rust (`src/` 8300, `tests/` 1490) plus the shell packaging.  No `unsafe` outside
 `src/audio/ring.rs` (one block) and the `set_var` in a test.
 
 ## Layout
@@ -10,19 +10,19 @@ About 7500 lines of Rust (`src/` 6100, `tests/` 690) plus the shell packaging.  
 | File | Lines | Contents |
 |---|---|---|
 | `src/lib.rs` | 31 | module list, `VERSION`, `PROJECT_URL` |
-| `src/main.rs` | 562 | argument parsing, `--selftest`, `--report`, starts the GUI |
-| `src/dsp/biquad.rs` | 329 | RBJ designs, coefficient maths, response, −3 dB crossings |
-| `src/dsp/chain.rs` | 304 | 12 biquads in series, cross-faded coefficient swaps, metering |
-| `src/dsp/pump.rs` | 266 | volume ramp, probe tone, soft clip, meter peak |
-| `src/dsp/resample.rs` | 248 | polyphase resampler (windowed-sinc, Kaiser) |
-| `src/dsp/mod.rs` | 340 | `Band`, `EqEngine` (3 bands × 4 sections), validation |
-| `src/audio/ring.rs` | 200 | lock-free SPSC float ring (the only `unsafe`) |
-| `src/audio/device.rs` | 501 | cpal setup, device list, the audio callback (`AudioCore::render`) |
-| `src/decode/mod.rs` | 489 | symphonia wrapper: `Decoder`, `peek`, `decode`, `expand_paths` |
-| `src/player.rs` | 1203 | playlist, feeder thread, transport, presets-in-memory, status |
-| `src/presets.rs` | 346 | preset JSON, user/built-in directories, "Last Settings" |
-| `src/plot.rs` | 342 | the response curve widget (its own module, it is the biggest widget) |
-| `src/gui.rs` | 1991 | egui window: menus, transport, playlist, filter panels, probe, dialogs, settings |
+| `src/main.rs` | 845 | argument parsing, `--selftest` (13 checks), `--report`, starts the GUI |
+| `src/dsp/biquad.rs` | 500 | six RBJ designs (notch, bell, two shelves, two cuts), coefficient maths, response, −3 dB crossings |
+| `src/dsp/chain.rs` | 320 | 24 biquads in series, cross-faded coefficient swaps, metering |
+| `src/dsp/pump.rs` | 371 | volume ramp, probe tone (with octave glide), soft clip, meter peak |
+| `src/dsp/resample.rs` | 260 | polyphase resampler (windowed-sinc, Kaiser) |
+| `src/dsp/mod.rs` | 394 | `Band`, `EqEngine` (6 bands × 4 sections), validation, `peak_boost_db()` |
+| `src/audio/ring.rs` | 198 | lock-free SPSC float ring (the only `unsafe`) |
+| `src/audio/device.rs` | 611 | cpal setup, device list, hardware period sizing, the audio callback (`AudioCore::render`) |
+| `src/decode/mod.rs` | 491 | symphonia wrapper: `Decoder`, `peek`, `decode`, `expand_paths` |
+| `src/player.rs` | 1372 | playlist, feeder thread, next-track prefetch, transport, presets-in-memory, status |
+| `src/presets.rs` | 368 | preset JSON, user/built-in directories, "Last Settings" |
+| `src/plot.rs` | 356 | the response curve widget (its own module, it is the biggest widget) |
+| `src/gui.rs` | 2191 | egui window: menus, transport, playlist, filter panels, probe, dialogs, settings |
 
 ## Signal path
 
@@ -30,12 +30,12 @@ About 7500 lines of Rust (`src/` 6100, `tests/` 690) plus the shell packaging.  
 file ──decode/mod.rs──▶ f32 stereo @ file rate
                           │  dsp/resample.rs (only if the rates differ)
                           ▼
-                    audio/ring.rs  ────────────────┐  (SPSC, 1 s deep)
+                    audio/ring.rs  ────────────────┐  (SPSC, 2 s deep, kept ≥ 0.5 s full)
       feeder thread "nm-feeder"                    │
                                                    ▼
 audio callback (real time, "nm-drain" only when silent)
       dsp/pump.rs   gain ramp + probe tone + soft clip
-      dsp/chain.rs  12 biquads (3 filters × up to 4 orders)
+      dsp/chain.rs  24 biquads (6 filters × up to 4 orders)
                                                    ▼
                     cpal output device
 ```
@@ -44,23 +44,31 @@ Three kinds of threads:
 
 * **UI thread** (egui).  Reads a snapshot through `Player::status()` and `Player::tracks()`, sends
   commands.  Never touches the audio buffers.
-* **Feeder thread** `nm-feeder` (`src/player.rs:673`).  Decodes, resamples and pushes into the ring;
-  picks the next track according to repeat/shuffle; reports `PlayerEvent`s.  All blocking work
-  (decoding, seeking, file IO) lives here.
+* **Feeder thread** `nm-feeder`.  Decodes, resamples and pushes into the ring; picks the next track
+  according to repeat/shuffle; reports `PlayerEvent`s.  All blocking work (decoding, seeking, file IO)
+  lives here.
+* **Prefetch thread** `nm-prefetch` (one per track, `Feeder::prefetch_next`).  Decodes the *next*
+  track while the current one plays, so a track change does not have to wait for a whole file to be
+  read — that wait used to empty the ring, which is an audible gap the dropout counter never saw.
+  The result is thrown away if the output rate changed in the meantime.
 * **Audio callback** (`AudioCore::render` in `src/audio/device.rs`).  Drains the ring, runs pump and
-  chain, updates meter/underrun counters.  It holds one `Mutex<AudioCore>` for the whole callback,
-  which is fine because the UI only ever holds it for a few instructions.  No allocation, no logging,
-  no syscalls in the callback.
+  chain, updates meter/underrun counters.  It wants the same `Mutex<AudioCore>` the UI uses, but it
+  only ever *tries* it: when the UI is holding it, the callback hands out silence and increments
+  `Sink::blocked` instead of waiting.  Blocking inside a cpal callback means the sound server resends
+  the previous period, which is exactly the "something cracks once in a while" complaint.  No
+  allocation, no logging, no syscalls in the callback — `Chain::process` keeps its scratch arrays in
+  the struct for that reason.
 
-In `--no-sound` mode there is no cpal stream at all; a thread `nm-drain` (`src/player.rs:682`) pulls
+In `--no-sound` mode there is no cpal stream at all; a thread `nm-drain` pulls
 the ring with the same code path at wall-clock speed, so the silent mode exercises the real engine.
 `AudioCore::render` does not burst when it is paused or the ring is empty — it resets its clock
 instead, which is what keeps the timeline honest in silent mode.
 
 ## Notes on the maths
 
-**Biquads** (`src/dsp/biquad.rs`) are the classic RBJ cookbook formulas, normalised to `a0 = 1`, stored
-as `[b0, b1, b2, a1, a2]`, implemented as direct form II transposed:
+**Biquads** (`src/dsp/biquad.rs`) are the classic RBJ cookbook formulas — notch, bell, low shelf, high
+shelf, low cut (electrically a high-pass) and high cut (a low-pass) — normalised to `a0 = 1`, stored as
+`[b0, b1, b2, a1, a2]`, implemented as direct form II transposed:
 
 ```rust
 y  = c[0]*x + st[0];
@@ -80,6 +88,19 @@ st[1] = c[2]*x - c[4]*y;
   numerical zero.
 * Because of the bilinear transform the realised −3 dB width is not exactly `f0/Q`; `crossings_db()`
   measures it on the designed coefficients and the GUI prints that, not the formula.
+* **A shelf carries its gain constant inside the analogue prototype, not outside.**  With
+  `A = 10^(gain/40)` and `k = tan(π f0/fs)`, the low shelf is the bilinear image of
+  `A(s² + a_z s + A)/(A s² + a_p s + 1)` and the high shelf of `A(A s² + a_z s + 1)/(s² + a_p s + A)`.
+  Put a `1` where the `A` belongs and the shape silently turns into a bell that is flat at both ends:
+  measured response at f0 was +2.25 dB for a +9 dB shelf and the half-gain point sat at 0.67·f0.  With
+  the right prototype the half-gain point *is* f0, at every rate and every gain — which is what
+  `--selftest` and the test `every_shape_sits_on_its_frequency_at_every_rate` now assert for ten rates
+  from 8 to 192 kHz.
+* The band's `q` doubles as a shelf's *slope*: `shelf_damping()` maps it to `S = q/0.7071` (clamped to
+  0.1…8) and gives pole and zero the same damping, so `q 0.707` is the textbook S = 1 shelf.
+* `EqEngine::peak_boost_db()` sweeps the whole chain and reports the biggest lift.  Above ~6 dB the
+  soft clipper starts folding peaks and the panel says so in the filter area — the honest answer to
+  "it crackles sometimes" is often simply that six bands of boost do not fit into ±1.0.
 
 **Live filter changes** (`src/dsp/chain.rs`).  Swapping coefficients, or clearing a filter's state,
 audibly clicks.  What works is cross-fading the **result**: each section keeps the old coefficients and
@@ -88,9 +109,17 @@ the old state next to the new ones, runs both paths and mixes `yo + (yn − yo) 
 prevents the click).  This was tried with coefficient interpolation first and that does *not* help —
 the zero of a notch moves instantly.
 
-**Pump** (`src/dsp/pump.rs`): volume and probe amplitude follow their target with a one-pole ramp
-(`1 − exp(−1/(0.005·fs))`, i.e. ~5 ms), applied per frame, not per sample.  The probe is a phase
-accumulator (`phase += 2π·f/fs`, wrapped by `floor`), added centre-paned.  Soft clip
+**Pump** (`src/dsp/pump.rs`): volume, probe amplitude and probe frequency follow their target with a
+one-pole ramp (`1 − exp(−1/(0.005·fs))`, i.e. ~5 ms; 20 ms for the frequency, so an octave button
+cannot click), applied per frame, not per sample.  The probe is a **cycles** accumulator
+(`phase += f/fs`, wrapped by `floor`) that is multiplied by 2π only when the sample is computed.  The
+first version added `2π·f/fs` to a counter that was then wrapped with `floor()` *and* multiplied by 2π
+again, which played every probe tone 2π times too high: 1 kHz came out as 6283 Hz, at every rate.  The
+frequency is clamped per rate (`probe_limit(fs)` = 95 % of Nyquist, capped at 24 kHz), so on an 8 kHz
+output the highest tone is 3.8 kHz instead of an alias.  `ProbeSettings::level_db` is what arrives at
+the *output*, because the tone is mixed in behind the filter chain: a notch can never swallow the tone
+that is being measured, and the tone keeps playing while the player is stopped — `active` gates the
+music path only, never the probe.  Soft clip
 `knee + (1 − knee)·tanh((|x| − knee)/(1 − knee))` with `knee = 0.92` by default (0 = hard clip) keeps
 a hot bell from crackling.
 
@@ -118,19 +147,38 @@ Things that are not obvious:
   transport or status line needs `Panel::default_size(…)`.  `paint()` derives that height from
   `Frame::side_top_panel(style)` + `spacing.interact_size.y` and hands the same `tight` flag into
   `transport(ui, tight)` / `status_bar(ui, tight)` so content and height cannot drift apart.
-* `Ui::columns(n, …)` divides its own `available_width()` — a width handed in by the caller is
-  ignored.  Scrollbar and frame margins have to come off the value passed down (`central_w - 36.0`
-  for the filter row), else the group frames stick over the window edge.
 * `Settings` carries `#[serde(default)]` on purpose: an older `settings.json` lacks the newer keys
   and must still load, otherwise device, window size and last folder are silently lost.
 * `--shot` (screenshot mode) uses `ctx.request_screenshot(…)`.  A window the compositor considers
   invisible gets no frames at all, so the mode also sends `ViewportCommand::RequestPaintWhileHidden`,
   `request_repaint()` and `with_always_on_top()`, and takes the shot after **3** frames rather than
-  dozens.
+  dozens.  Under Wayland that callback never fires on a real desktop, so local documentation shots go
+  through the X11 back end: `WAYLAND_DISPLAY= DISPLAY=:0 notched-music --no-sound --size 1400x900
+  --shot docs/oberflaeche.png`; CI uses `xvfb-run` instead.
+* A `ComboBox` measures itself against its **longest entry**.  A filter-kind menu offering "High shelf
+  (treble up/down)" made every panel wider than a 520 px window and pushed the whole filter group over
+  the window edge; the entries now use the short kind names and put the explanation in
+  `on_hover_text`.
+* A `ScrollArea` that scrolls in one axis cannot be width-capped with `auto_shrink([false, false])`:
+  `containers/scroll_area.rs` uses `inner_size.max(content_size)` for the non-scrolling axis, so
+  `ui.set_max_width(…)` does nothing there.  If a group sticks out of the window the *content* has to
+  get narrower — which is why `tests/test_layout.rs` measures every painted shape against the screen
+  rectangle instead of trusting the layout code.
+* `Ui::columns(n, …)` divides its own `available_width()` — a width handed in by the caller is
+  ignored.  `filters_per_row()`/`filters_narrow()` decide the column count (6 above 3·410 px, else 3,
+  2 in the compact mode), each column is capped with
+  `column.set_max_width(column.available_width())`, and the scroll area is handed `central_w - 14.0`.
 
 *cpal 0.18.* `SampleRate` is a plain `u32`; there is no `BuildError`/`OpenError` split any more, all
 errors are `cpal::Error`.  Rate selection has to go through `SupportedStreamConfigRange::contains_rate`
-and `with_sample_rate` (`choose_config` in `src/audio/device.rs` scores F32 and stereo).  Device ids
+and `with_sample_rate` (`choose_config` in `src/audio/device.rs` scores F32 and stereo).  The
+**buffer size** turns out to matter more than it looks: taking `SupportedBufferSize::Range{min, …}`
+gave the driver's minimum, 64–96 frames (~2 ms), i.e. 500–750 callbacks per second and a good chance
+that one of them loses a scheduling fight.  `buffer_for(cfg.buffer_size(), rate, buffer_ms)` now asks
+for `buffer_ms` (default 20 ms = 960 frames at 48 kHz) clamped into the device's range, reachable from
+the `Audio` menu and `--buffer-ms` (0/5/10/20/40/80 ms).  Measured with the busy-window test, which
+holds the core lock for 3 ms every 70 ms on purpose: 1 ms period → 35 refused callbacks, 5 ms → 16,
+20 ms → 3, and no dropouts in any of the three runs.  Device ids
 (`alsa:pulse`, `alsa:hw:0,0`, …) are `Display` only — there is no `FromStr` — so the device picker
 matches by full id, by the part after the last `:`, or by a substring of the display name.
 Enumerating devices makes ALSA/JACK/OSS print their complaints to stderr; `QuietStderr` (fd 2 pointed
@@ -166,20 +214,37 @@ NM_TEST_MUSIK=/path/to/music cargo test         # decode tests against real file
 NM_TEST_MUSIK=/path/to/music cargo test --release
 ```
 
-23 tests: `tests/test_dsp.rs` (biquad against analytic values, chain == direct cascade, live switching
-stays click-free, resampler length and aliasing, impossible filters refused),
+39 tests: `tests/test_dsp.rs` (biquad against analytic values for **all six shapes at ten sample
+rates**, chain == direct cascade, live switching stays click-free, switching a +12 dB low shelf never
+steps more than 0.09 per frame, the six-band chain at maximum boost stays finite and inside the
+clipper, the probe tone plays the frequency it claims at every rate, octave buttons clamp below
+Nyquist, resampler length and aliasing, impossible filters refused), `tests/test_ring.rs` (a track
+change really throws away what was still buffered, only a starved stream counts as a dropout, the
+buffer really is 2 s with 0.5 s kept in reserve),
 `tests/test_presets.rs` (factory preset, JSON round trip, tolerant loading, broken file reported, last
 settings file), `tests/test_decode.rs` (header peek, full decode length, "audio actually moves",
 chunk-wise reading, seeking, unsupported files, error messages — skipped when no music is configured),
 `tests/test_player.rs` (factory preset is live, filters survive an output change, bad bands are
 reported without a sound device), `tests/test_output.rs` (three seconds through the real device with
-zero dropouts, skipped on machines without one).
+zero dropouts, plus the busy-window test described above; both skip on machines without a device).
 
-`--selftest` runs the same analytic checks without a test harness, and is what CI runs first.
+`--selftest` runs the same checks as 13 numbered steps without a test harness, and is what CI runs
+first: shapes per rate, probe frequency/level per rate, probe past player and filters, honest dropout
+counting.  `--report` prints the numbers the README quotes, including one row per sample rate for all
+six shapes (`cut at f0` −3.01 dB, `shelf at f0` exactly half the set gain) and the highest probe
+frequency each rate allows.
+
+**Dropout accounting** (`AudioCore::render`): a block that got less than it asked for counts as an
+underrun once at least two blocks have been delivered since the last `reset()`.  Counting only
+*partially* filled blocks, as earlier versions did, hides the loudest kind of hole — a block that
+found the ring completely empty — which is why people heard dropouts that the status line never
+showed.  Cold starts, seeks and track changes stay uncounted, because those gaps are expected.
 
 ### Measuring the real output (loopback)
 
-The end-to-end proof that the filter reaches the audible signal, done with a PipeWire null sink:
+The end-to-end proof that the filter reaches the audible signal, done with a PipeWire null sink.  The
+same recording proves the other half: with the probe tone on 1 kHz and a notch at 1 kHz, the tone stays
+at its own level, because it is mixed in after the chain.
 
 ```bash
 pactl load-module module-null-sink sink_name=nmloop sink_properties=device.description=NmLoopback

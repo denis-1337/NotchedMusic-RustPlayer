@@ -23,8 +23,8 @@ use super::biquad::Coefs;
 
 /// The engine handles stereo; more channels are clamped to this.
 pub const MAX_CHANNELS: usize = 2;
-/// Three bands × four biquads per band.
-pub const MAX_SECTIONS: usize = 12;
+/// Six bands × four biquads per band.
+pub const MAX_SECTIONS: usize = super::N_BANDS * super::MAX_ORDER as usize;
 /// Length of a live parameter crossfade in seconds (≈6 ms: far below the
 /// audible click threshold, far above one block at ordinary settings).
 pub const FADE_SEC: f64 = 0.006;
@@ -101,6 +101,12 @@ pub fn fade_frames(fs: f64, secs: f64) -> i64 {
 pub struct Chain {
     secs: Vec<Section>,
     nch: usize,
+    /// Indices of the sections that do something in the current block.  Kept in
+    /// the struct because the audio callback must not allocate.
+    active: [u8; MAX_SECTIONS],
+    n_active: usize,
+    /// Crossfade progress of each active section, parallel to `active`.
+    prog: [f64; MAX_SECTIONS],
     peak: [f64; MAX_CHANNELS],
     sumsq: [f64; MAX_CHANNELS],
     nframes: i64,
@@ -112,6 +118,9 @@ impl Chain {
         Chain {
             secs: vec![Section::default(); MAX_SECTIONS],
             nch,
+            active: [0; MAX_SECTIONS],
+            n_active: 0,
+            prog: [1.0; MAX_SECTIONS],
             peak: [0.0; MAX_CHANNELS],
             sumsq: [0.0; MAX_CHANNELS],
             nframes: 0,
@@ -189,32 +198,37 @@ impl Chain {
         // fade is skipped — but only if no state is still ringing, otherwise it
         // would freeze and reappear the next time it is enabled (e.g. after
         // bypass).
-        let mut active: Vec<usize> = Vec::with_capacity(MAX_SECTIONS);
-        for (i, s) in self.secs.iter().enumerate() {
+        self.n_active = 0;
+        for i in 0..self.secs.len() {
+            let s = &self.secs[i];
             if s.fade_left > 0
                 || !Coefs::from_array(s.c).is_identity()
                 || !Coefs::from_array(s.old).is_identity()
                 || s.state_energy(nch) != 0.0
             {
-                active.push(i);
+                self.active[self.n_active] = i as u8;
+                self.n_active += 1;
             }
         }
-        if active.is_empty() {
+        if self.n_active == 0 {
             self.count_meter(buf, frames, nch);
             return;
         }
 
-        let mut prog = vec![1.0f64; active.len()];
+        for v in self.prog.iter_mut() {
+            *v = 1.0;
+        }
 
         for f in 0..frames {
             // Advance every crossfade at most once per frame.
             let mut fading = false;
-            for (k, &i) in active.iter().enumerate() {
+            for k in 0..self.n_active {
+                let i = self.active[k] as usize;
                 let s = &mut self.secs[i];
-                prog[k] = 1.0;
+                self.prog[k] = 1.0;
                 if s.fade_left > 0 {
                     s.fade_left -= 1;
-                    prog[k] = 1.0 - s.fade_left as f64 / s.fade_total as f64;
+                    self.prog[k] = 1.0 - s.fade_left as f64 / s.fade_total as f64;
                     if s.fade_left == 0 {
                         s.old = s.c;
                         s.st_old = s.st;
@@ -226,16 +240,18 @@ impl Chain {
 
             let frame = &mut buf[f * nch..(f + 1) * nch];
             if !fading {
-                for &i in &active {
+                for k in 0..self.n_active {
+                    let i = self.active[k] as usize;
                     let s = &mut self.secs[i];
                     for ch in 0..nch {
                         frame[ch] = bi_step(&s.c, &mut s.st[ch], frame[ch] as f64) as f32;
                     }
                 }
             } else {
-                for (k, &i) in active.iter().enumerate() {
+                for k in 0..self.n_active {
+                    let i = self.active[k] as usize;
+                    let a = self.prog[k];
                     let s = &mut self.secs[i];
-                    let a = prog[k];
                     for ch in 0..nch {
                         let v = frame[ch] as f64;
                         let yn = bi_step(&s.c, &mut s.st[ch], v);

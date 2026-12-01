@@ -7,7 +7,7 @@
 //! is exactly the failure these tests look for.
 
 use egui::{Context, RawInput, Rect, Vec2};
-use notchedmusic::gui::{App, MIN_WINDOW, Settings, filters_narrow};
+use notchedmusic::gui::{App, MIN_WINDOW, Settings, filters_narrow, filters_per_row};
 use notchedmusic::player::Output;
 
 #[test]
@@ -34,6 +34,13 @@ fn the_filter_row_switches_to_drag_values_when_narrow() {
         filters_narrow(4000.0, false),
         "and the setting switches the sliders off regardless"
     );
+    // Six panels need a row each to be of any use; a row of six 200 px panels is
+    // fine, three 350 px panels are fine, two 300 px panels are not.
+    assert_eq!(filters_per_row(1384.0, true), 6, "one row of six");
+    assert_eq!(filters_per_row(1200.0, true), 3, "three columns");
+    assert_eq!(filters_per_row(700.0, true), 3, "still three at 700 px");
+    assert_eq!(filters_per_row(540.0, true), 2, "compact below that");
+    assert_eq!(filters_per_row(1384.0, false), 2, "sliders off = compact");
 }
 
 #[test]
@@ -71,6 +78,7 @@ fn shapes(w: f32, h: f32) -> (Vec<egui::Shape>, Rect) {
             device_id: None,
             rate: 48_000,
             silent: true,
+            buffer_ms: 0,
         },
         true,
         None,

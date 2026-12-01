@@ -65,11 +65,11 @@ fn schema_default() -> u32 {
 }
 
 fn bands_default() -> Vec<Band> {
-    vec![Band::default(), Band::off(), Band::off()]
+    vec![Band::off(); N_BANDS]
 }
 
 impl Preset {
-    /// A preset from three bands.
+    /// A preset from all bands.
     pub fn new(name: &str, bands: [Band; N_BANDS]) -> Preset {
         Preset {
             schema: SCHEMA,
@@ -84,33 +84,51 @@ impl Preset {
         }
     }
 
-    /// The factory preset: one notch at 4 kHz, Q 2.8, order 1.
+    /// The factory preset: one notch at 4 kHz, Q 2.8, order 1.  The other five
+    /// bands are pre-set to sensible shapes (bell, both shelves, both cuts) but
+    /// switched off, so the sound on first start is unchanged and the shapes are
+    /// one click away.
     pub fn factory() -> Preset {
-        let mut p = Preset::new(
-            DEFAULT_PRESET_NAME,
-            [
-                Band {
-                    kind: FilterKind::Notch,
-                    freq: DEFAULT_NOTCH_FREQ,
-                    q: DEFAULT_NOTCH_Q,
-                    gain_db: 0.0,
-                    order: 1,
-                    enabled: true,
-                },
-                Band {
-                    enabled: false,
-                    ..Band::default()
-                },
-                Band {
-                    kind: FilterKind::Bell,
-                    freq: 250.0,
-                    q: 1.0,
-                    gain_db: 0.0,
-                    order: 1,
-                    enabled: false,
-                },
-            ],
-        );
+        let mut bands = [Band::off(); N_BANDS];
+        bands[0] = Band {
+            kind: FilterKind::Notch,
+            freq: DEFAULT_NOTCH_FREQ,
+            q: DEFAULT_NOTCH_Q,
+            gain_db: 0.0,
+            order: 1,
+            enabled: true,
+        };
+        bands[1] = Band {
+            kind: FilterKind::Bell,
+            freq: 250.0,
+            q: 1.0,
+            ..Band::off()
+        };
+        bands[2] = Band {
+            kind: FilterKind::LowShelf,
+            freq: 120.0,
+            q: 0.707,
+            ..Band::off()
+        };
+        bands[3] = Band {
+            kind: FilterKind::HighShelf,
+            freq: 6000.0,
+            q: 0.707,
+            ..Band::off()
+        };
+        bands[4] = Band {
+            kind: FilterKind::LowCut,
+            freq: 60.0,
+            q: 0.707,
+            ..Band::off()
+        };
+        bands[5] = Band {
+            kind: FilterKind::HighCut,
+            freq: 16_000.0,
+            q: 0.707,
+            ..Band::off()
+        };
+        let mut p = Preset::new(DEFAULT_PRESET_NAME, bands);
         p.comment = Some(format!(
             "Notch at {DEFAULT_NOTCH_FREQ:.0} Hz, Q {DEFAULT_NOTCH_Q} — move it to your own frequency (menu: Measure tone)."
         ));
@@ -119,13 +137,10 @@ impl Preset {
 
     /// All filters bypassed.
     pub fn flat() -> Preset {
-        Preset::new(
-            "Flat (all filters off)",
-            [Band::off(), Band::off(), Band::off()],
-        )
+        Preset::new("Flat (all filters off)", [Band::off(); N_BANDS])
     }
 
-    /// The three bands, padded/truncated to exactly `N_BANDS`.
+    /// The bands, padded/truncated to exactly `N_BANDS`.
     pub fn band_array(&self) -> [Band; N_BANDS] {
         let mut out = [Band::off(); N_BANDS];
         for (i, b) in self.bands.iter().take(N_BANDS).enumerate() {

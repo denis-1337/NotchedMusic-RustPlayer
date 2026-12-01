@@ -2,7 +2,7 @@
 //! Filter maths, the filter chain under live changes, and the resampler.
 
 use notchedmusic::dsp::resample::Resampler;
-use notchedmusic::dsp::{Chain, Coefs, biquad};
+use notchedmusic::dsp::{Band, Chain, Coefs, EqEngine, biquad};
 
 const FS: f64 = 48_000.0;
 
@@ -272,5 +272,417 @@ fn impossible_filters_are_refused() {
     assert!(
         biquad::bell(1000.0, FS, 1.0, 120.0).is_err(),
         "+120 dB accepted"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Six shapes, every sample rate, and the probe tone.
+// ---------------------------------------------------------------------------
+
+/// Frequency of a pure tone from its lag-one autocorrelation; no window
+/// effects, so it works at a frequency that is not a whole analysis bin.
+fn frequency_of(samples: &[f32], fs: f64) -> f64 {
+    let (mut xy, mut xx, mut yy) = (0.0f64, 0.0f64, 0.0f64);
+    for (a, b) in samples.iter().zip(samples.iter().skip(1)) {
+        let (a, b) = (f64::from(*a), f64::from(*b));
+        xy += a * b;
+        xx += a * a;
+        yy += b * b;
+    }
+    let r = (xy / (xx.sqrt() * yy.sqrt())).clamp(-1.0, 1.0);
+    r.acos() * fs / std::f64::consts::TAU
+}
+
+/// Rate-parameterised Goertzel: amplitude of one sine component.
+fn amp_at(samples: &[f32], freq: f64, fs: f64) -> f64 {
+    let n = samples.len();
+    // Angular frequency: 2*pi*f/fs.  Writing 2.0 * TAU here measures the tone an
+    // octave above the one that is playing and reports silence.
+    let w = std::f64::consts::TAU * freq / fs;
+    let c = 2.0 * w.cos();
+    let (mut s1, mut s2) = (0.0f64, 0.0f64);
+    for &x in samples {
+        let s0 = x as f64 + c * s1 - s2;
+        s2 = s1;
+        s1 = s0;
+    }
+    2.0 * (s1 - s2 * w.cos()).hypot(s2 * w.sin()) / n as f64
+}
+
+/// Every rate the app can end up on.  A card set to 8 or 22.05 kHz is rare but
+/// legal, and a filter that drifts with the rate EQs the wrong note.
+const RATES: [f64; 10] = [
+    8_000.0,
+    11_025.0,
+    16_000.0,
+    22_050.0,
+    32_000.0,
+    44_100.0,
+    48_000.0,
+    88_200.0,
+    96_000.0,
+    192_000.0,
+];
+
+#[test]
+fn every_shape_sits_on_its_frequency_at_every_rate() {
+    for &fs in &RATES {
+        // A quarter of the sample rate is still far below Nyquist and above the
+        // lowest frequency the app offers, so it works at 8 kHz as well as 192.
+        let f0 = (fs * 0.2).clamp(30.0, 8_000.0);
+
+        let n = biquad::notch(f0, fs, 8.0).expect("notch");
+        let depth = n.response_db(f0, fs);
+        assert!(
+            depth < -100.0,
+            "notch at {f0:.0} Hz on {fs} Hz is only {depth:.1} dB deep"
+        );
+
+        for (name, c) in [
+            ("low cut", biquad::lowcut(f0, fs, 0.707).expect("low cut")),
+            ("high cut", biquad::highcut(f0, fs, 0.707).expect("high cut")),
+        ] {
+            let at = c.response_db(f0, fs);
+            assert!(
+                (at + 3.0103).abs() < 0.05,
+                "{name} at {f0:.0} Hz on {fs} Hz: {at:+.2} dB at f0, want −3.01"
+            );
+        }
+
+        for (name, c, boost_low) in [
+            (
+                "low shelf",
+                biquad::lowshelf(f0, fs, 0.707, 9.0).expect("low shelf"),
+                true,
+            ),
+            (
+                "high shelf",
+                biquad::highshelf(f0, fs, 0.707, 9.0).expect("high shelf"),
+                false,
+            ),
+        ] {
+            let at = c.response_db(f0, fs);
+            // The shelf's labelled frequency is the half-gain point, and with a
+            // prewarped design that is the value at f0 itself — not something
+            // that has to be searched for.
+            assert!(
+                (at - 4.5).abs() < 0.05,
+                "{name} at {f0:.0} Hz on {fs} Hz: {at:+.2} dB at f0, want half of +9 = +4.50"
+            );
+            // Three octaves to the boosted side it has to be nearly at +9 dB, and
+            // on the other side nearly at 0.
+            let up = (f0 * 8.0).min(fs * 0.49);
+            let down = (f0 / 8.0).max(fs * 1.0e-4);
+            let (boosted, flat) = if boost_low {
+                (c.response_db(down, fs), c.response_db(up, fs))
+            } else {
+                (c.response_db(up, fs), c.response_db(down, fs))
+            };
+            assert!(
+                boosted > 8.4,
+                "{name} at {f0:.0} Hz on {fs} Hz: only {boosted:+.2} dB three octaves in"
+            );
+            assert!(
+                flat.abs() < 0.35,
+                "{name} at {f0:.0} Hz on {fs} Hz: {flat:+.2} dB on the flat side"
+            );
+        }
+
+        // And a bell tuned to f0 must reach its gain at f0, at every rate.
+        let bell = biquad::bell(f0, fs, 2.0, -6.0).expect("bell");
+        let at = bell.response_db(f0, fs);
+        assert!(
+            (at + 6.0).abs() < 0.05,
+            "bell at {f0:.0} Hz on {fs} Hz: {at:+.2} dB at f0, want −6"
+        );
+    }
+}
+
+#[test]
+fn the_probe_tone_is_the_frequency_it_claims_at_every_rate() {
+    use notchedmusic::dsp::pump::{ProbeSettings, Pump, probe_limit};
+    for &fs in &RATES {
+        let limit = probe_limit(fs);
+        assert!(
+            limit < fs * 0.5 && limit >= 1.0,
+            "probe limit {limit:.0} Hz is not below Nyquist of {fs} Hz"
+        );
+        // A request far above the rate gets pulled inside it instead of folding
+        // back down as an alias — the bug that made 12 kHz audible at 8 kHz.
+        let want = ProbeSettings {
+            enabled: true,
+            freq: 12_000.0,
+            level_db: -18.0,
+        };
+        let mut pump = Pump::new(fs);
+        pump.set_probe(want.freq, want.level_db);
+        let got = pump.probe();
+        assert!(
+            got.freq <= limit + 1e-9,
+            "probe at {:.0} Hz on {fs} Hz passes its {limit:.0} Hz limit",
+            got.freq
+        );
+
+        // Let the ramps settle, then measure a whole number of periods.
+        let frames = (fs as usize).min(16_384);
+        let mut buf = vec![0.0f32; frames * 2];
+        for _ in 0..4 {
+            // The pump mixes the tone into whatever is in the buffer, which is
+            // the freshly decoded audio in the app and silence here.
+            buf.iter_mut().for_each(|v| *v = 0.0);
+            pump.process(&mut buf, frames);
+        }
+        let left: Vec<f32> = buf.iter().step_by(2).copied().collect();
+        let level = ProbeSettings {
+            enabled: true,
+            freq: got.freq,
+            level_db: -18.0,
+        }
+        .amplitude();
+        let rms = (left.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>()
+            / left.len() as f64)
+            .sqrt();
+        let measured = frequency_of(&left, fs);
+        assert!(
+            (rms - level / 2.0f64.sqrt()).abs() / level < 0.02,
+            "probe on {fs} Hz: rms {rms:.5}, expected {level:.5} / √2"
+        );
+        assert!(
+            (measured - got.freq).abs() / got.freq < 0.002,
+            "probe on {fs} Hz sounds like {measured:.2} Hz, asked for {:.2} Hz",
+            got.freq
+        );
+    }
+}
+
+#[test]
+fn octave_steps_double_and_halve_and_stop_at_the_limit() {
+    use notchedmusic::dsp::pump::{Pump, MAX_PROBE_FREQ, MIN_PROBE_FREQ, octave, probe_limit};
+    assert_eq!(octave(1000.0, 1, MAX_PROBE_FREQ), 2000.0);
+    assert_eq!(octave(1000.0, -1, MAX_PROBE_FREQ), 500.0);
+    assert_eq!(octave(1000.0, 3, MAX_PROBE_FREQ), 8000.0);
+    assert_eq!(octave(15_000.0, 1, 22_050.0), 22_050.0, "clamped, not aliased");
+    assert_eq!(octave(20.0, -2, MAX_PROBE_FREQ), 5.0);
+    assert_eq!(octave(0.0, 1, MAX_PROBE_FREQ), MIN_PROBE_FREQ);
+
+    // A pump steps relative to where it is now, and never leaves its band.
+    let mut pump = Pump::new(8_000.0);
+    let mut buf = vec![0.0f32; 512 * 2];
+    pump.set_probe(1000.0, -18.0);
+    for _ in 0..4 {
+        pump.process(&mut buf, 512);
+    }
+    pump.shift_probe_octaves(1);
+    for _ in 0..16 {
+        pump.process(&mut buf, 512);
+    }
+    assert_eq!(pump.probe().freq, 2000.0);
+    // Two more octaves would be 16 kHz on an 8 kHz card: it stops at the limit.
+    pump.shift_probe_octaves(2);
+    pump.shift_probe_octaves(2);
+    assert!(
+        pump.probe().freq <= probe_limit(8_000.0),
+        "probe walked to {:.0} Hz",
+        pump.probe().freq
+    );
+    pump.shift_probe_octaves(-12);
+    for _ in 0..64 {
+        pump.process(&mut buf, 512);
+    }
+    assert!(
+        pump.probe().freq >= MIN_PROBE_FREQ,
+        "probe walked below audibility: {:.1} Hz",
+        pump.probe().freq
+    );
+    assert_eq!(pump.probe().level_db, -18.0, "octaves must not change the level");
+}
+
+#[test]
+fn the_probe_tone_ignores_the_player_and_the_filters() {
+    use notchedmusic::audio::device::AudioCore;
+    use notchedmusic::audio::ring::ring;
+    use notchedmusic::dsp::pump::{ProbeSettings, Pump};
+    let fs = FS;
+    let (_writer, reader) = ring(4096, 2);
+    // The writer is dropped: nothing is decoded, nothing is playing.
+    let mut engine = EqEngine::new(fs, 2);
+    let mut deep = Band::off();
+    deep.enabled = true;
+    deep.freq = 1000.0;
+    deep.q = 8.0;
+    deep.order = 4;
+    engine.set_band(0, &deep).expect("a 4x notch at 1 kHz is legal everywhere");
+    let mut core = AudioCore::new(engine, Pump::new(fs), reader, 2, fs);
+    core.set_probe(ProbeSettings {
+        enabled: true,
+        freq: 1000.0,
+        level_db: -18.0,
+    });
+
+    // 1920 frames at 48 kHz is exactly four periods of 1 kHz: no leakage, and
+    // the numbers below are the amplitudes themselves.
+    let mut buf = vec![0.0f32; 1920 * 2];
+    for _ in 0..8 {
+        core.render(&mut buf, 1920);
+    }
+    let left: Vec<f32> = buf.iter().step_by(2).copied().collect();
+    let stopped = amp_at(&left, 1000.0, fs);
+    assert!(
+        stopped > 0.11,
+        "probe while stopped, behind a 4x notch on its own frequency: {stopped:.5}"
+    );
+
+    // The same core with the player switched on but nothing in the ring.
+    core.set_active(true);
+    for _ in 0..8 {
+        core.render(&mut buf, 1920);
+    }
+    let left: Vec<f32> = buf.iter().step_by(2).copied().collect();
+    let playing = amp_at(&left, 1000.0, fs);
+    assert!(
+        (playing - stopped).abs() < 0.005,
+        "the tone changed when the player started: {stopped:.5} -> {playing:.5}"
+    );
+
+    // And a notch switched on *at* the tone's frequency afterwards: the tone is
+    // mixed in behind the filters, so it stays where it was.
+    let mut on = Band::off();
+    on.enabled = true;
+    on.freq = 1000.0;
+    on.q = 12.0;
+    on.order = 4;
+    core.set_band(1, &on).expect("the second notch fits");
+    for _ in 0..24 {
+        core.render(&mut buf, 1920);
+    }
+    let left: Vec<f32> = buf.iter().step_by(2).copied().collect();
+    let after = amp_at(&left, 1000.0, fs);
+    assert!(
+        (after - stopped).abs() < 0.005,
+        "a notch at the probe's own frequency swallowed it: {stopped:.5} -> {after:.5}"
+    );
+    // The music path, in contrast, is silenced by that same notch: the same two
+    // bands on a plain engine are 100 dB down at the tone's frequency.
+    let mut check = EqEngine::new(fs, 2);
+    check.set_band(0, &deep).expect("first notch");
+    check.set_band(1, &on).expect("second notch");
+    let music = check.response_db(1000.0);
+    assert!(
+        music < -100.0,
+        "the filters themselves are only {music:.1} dB deep at 1 kHz"
+    );
+}
+
+#[test]
+fn a_hot_six_band_chain_stays_on_the_number_line() {
+    // Crackling is usually a number leaving the sane range: a design that went
+    // unstable, or six bands of boost that the output stage cannot carry.  The
+    // most aggressive settings the app allows, driven with full-scale noise.
+    for &fs in &[8_000.0f64, 44_100.0, 96_000.0] {
+        let mut engine = EqEngine::new(fs, 2);
+        let top = fs * 0.4;
+        let settings = [
+            (biquad::FilterKind::LowShelf, 40.0f64, 4.0f64, 12.0f64, 2),
+            (biquad::FilterKind::HighShelf, top, 4.0, 12.0, 2),
+            (biquad::FilterKind::Bell, 1_000.0, 12.0, 12.0, 1),
+            (biquad::FilterKind::LowCut, 20.0, 0.707, 0.0, 4),
+            (biquad::FilterKind::HighCut, top, 0.707, 0.0, 4),
+            (biquad::FilterKind::Notch, (fs * 0.1).min(4_000.0), 8.0, 0.0, 4),
+        ];
+        for (i, (kind, freq, q, gain, order)) in settings.iter().enumerate() {
+            let mut band = Band::off();
+            band.kind = *kind;
+            band.freq = *freq;
+            band.q = *q;
+            band.gain_db = *gain;
+            band.order = *order;
+            band.enabled = true;
+            engine
+                .set_band(i, &band)
+                .unwrap_or_else(|e| panic!("{kind:?} at {freq} Hz on {fs} Hz: {e:?}"));
+        }
+        assert!(
+            engine.peak_boost_db() > 10.0,
+            "six bands of +12 dB shelves report only {:.1} dB of boost",
+            engine.peak_boost_db()
+        );
+
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut pump = notchedmusic::dsp::pump::Pump::new(fs);
+        let mut worst_output = 0.0f32;
+        for _ in 0..400 {
+            let mut buf = vec![0.0f32; 128 * 2];
+            for v in buf.iter_mut() {
+                // xorshift: deterministic, full band, no NaN possible.
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                *v = (((state as i64 as f64) / (i64::MAX as f64)) * 0.9) as f32;
+            }
+            engine.process(&mut buf, 128);
+            pump.process(&mut buf, 128);
+            for &v in &buf {
+                assert!(v.is_finite(), "engine produced {v} on {fs} Hz");
+                worst_output = worst_output.max(v.abs());
+            }
+        }
+        assert!(
+            worst_output <= 1.001,
+            "the level stage handed out {} on {fs} Hz: the sound card clips that",
+            worst_output
+        );
+    }
+}
+
+#[test]
+fn switching_a_big_boost_in_and_out_does_not_click() {
+    // The user heard occasional crackles.  A live filter change is the one
+    // place where the signal is allowed to change shape, so it gets a hard
+    // bound: no jump anywhere near a click, and no NaN.
+    let fs = FS;
+    let mut engine = EqEngine::new(fs, 2);
+    let mut shelf = Band::off();
+    shelf.kind = biquad::FilterKind::LowShelf;
+    shelf.freq = 200.0;
+    shelf.q = 0.707;
+    shelf.gain_db = 12.0;
+    shelf.order = 2;
+    engine
+        .set_band(0, &shelf)
+        .expect("a +12 dB low shelf at 200 Hz fits");
+
+    let mut phase = 0.0f64;
+    let mut worst_step = 0.0f32;
+    let mut previous: Option<f32> = None;
+    let chunk = 100usize;
+    for block in 0..64 {
+        if block == 20 || block == 44 {
+            shelf.enabled = !shelf.enabled;
+            engine.set_band(0, &shelf).expect("switching the shelf");
+            assert!(engine.is_fading(), "the change was applied without a fade");
+        }
+        let mut buf = vec![0.0f32; chunk * 2];
+        for f in 0..chunk {
+            let s = (phase * std::f64::consts::TAU).sin() as f32;
+            phase += 400.0 / fs;
+            phase -= phase.floor();
+            buf[f * 2] = 0.2 * s;
+            buf[f * 2 + 1] = 0.2 * s;
+        }
+        engine.process(&mut buf, chunk);
+        for &v in &buf {
+            assert!(v.is_finite(), "filter switch produced {v}");
+            if let Some(p) = previous {
+                worst_step = worst_step.max((v - p).abs());
+            }
+            previous = Some(v);
+        }
+    }
+    // A 400 Hz tone at 0.2 moves at most 2*0.2*sin(pi*400/48000) = 0.0105 per
+    // frame; boosted +12 dB that is 0.042.  Anything close to a step of a
+    // tenth is a click you can hear.
+    assert!(
+        worst_step < 0.09,
+        "largest sample-to-sample jump during a shelf switch: {worst_step:.4}"
     );
 }
