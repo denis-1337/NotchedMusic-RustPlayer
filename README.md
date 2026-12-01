@@ -51,8 +51,8 @@ Written in Rust. One binary, no Python, no ffmpeg, no Qt, no web runtime.
 Grab the newest [release](../../releases) and unpack it:
 
 ```bash
-tar xf notched-music-1.0.0-linux-x86_64.tar.gz
-cd notched-music-1.0.0-linux-x86_64
+tar xf notched-music-1.1.0-linux-x86_64.tar.gz
+cd notched-music-1.1.0-linux-x86_64
 ./notched-music
 ```
 
@@ -62,8 +62,8 @@ The same archive works on any x86-64 Linux with glibc ≥ 2.31 (Ubuntu 20.04+, D
 Two more shapes of the same build:
 
 ```bash
-./notched-music-1.0.0-linux-x86_64.run   # self-extracting, installs to ~/.local/share/notchedmusic
-notched-music-1.0.0-x86_64.AppImage       # one single file, run it anywhere (FUSE or --appimage-extract)
+./notched-music-1.1.0-linux-x86_64.run   # self-extracting, installs to ~/.local/share/notchedmusic
+notched-music-1.1.0-x86_64.AppImage       # one single file, run it anywhere (FUSE or --appimage-extract)
 ```
 
 If you like an application-menu entry:

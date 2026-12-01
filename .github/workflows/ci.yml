@@ -4,6 +4,10 @@ name: CI
 on:
   push:
     branches: [main]
+    # A tag is what a release is cut from, so the tag itself has to produce the
+    # archives: then the files on the release page are built from the tagged
+    # commit and not from whatever happened to be on main that day.
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
