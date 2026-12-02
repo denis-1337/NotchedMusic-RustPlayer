@@ -1196,7 +1196,7 @@ impl Player {
             // A preset written at 48 kHz may contain frequencies an 8 kHz output
             // cannot represent; move them to the limit instead of failing.
             let mut b = *b;
-            b.freq = b.freq.clamp(10.0, limit);
+            b.freq = b.freq.clamp(10.0, b.freq_ceiling(limit));
             self.set_band(i, &b)?;
         }
         if let Some(v) = preset.volume {

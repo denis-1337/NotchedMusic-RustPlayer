@@ -98,6 +98,7 @@ fn the_boost_warning_computes_from_the_mirror_of_the_bands() {
         gain_db: 12.0,
         order: 2,
         enabled: true,
+        ..Band::off()
     };
     bands[1] = Band {
         kind: FilterKind::HighShelf,
@@ -106,6 +107,7 @@ fn the_boost_warning_computes_from_the_mirror_of_the_bands() {
         gain_db: 6.0,
         order: 1,
         enabled: true,
+        ..Band::off()
     };
     let boost = dsp::chain_peak_boost_db(&bands, 48_000.0);
     assert!(

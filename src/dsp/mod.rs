@@ -46,6 +46,9 @@ pub struct Band {
     pub freq: f64,
     #[serde(default = "default_q")]
     pub q: f64,
+    /// Bandwidth in octaves, used by the TMNMT band-stop only.
+    #[serde(default = "default_bw")]
+    pub bw_oct: f64,
     #[serde(default)]
     pub gain_db: f64,
     #[serde(default = "default_order")]
@@ -60,6 +63,9 @@ fn default_freq() -> f64 {
 fn default_q() -> f64 {
     8.0
 }
+fn default_bw() -> f64 {
+    biquad::DEFAULT_BW_OCT
+}
 fn default_order() -> u32 {
     1
 }
@@ -73,6 +79,7 @@ impl Default for Band {
             kind: FilterKind::Notch,
             freq: 4000.0,
             q: 8.0,
+            bw_oct: biquad::DEFAULT_BW_OCT,
             gain_db: 0.0,
             order: 1,
             enabled: true,
@@ -90,6 +97,22 @@ impl Band {
     }
 
     /// Check the parameters themselves (not the sample-rate dependent part).
+    /// The highest centre frequency this band can be given.
+    ///
+    /// `limit` is the engine-wide cap; a band stop also has to keep its **own
+    /// upper edge** under it, otherwise `fc · 2^(bw/2)` would sit at Nyquist and
+    /// the filter could not be designed at all (the pre-warp of an edge at
+    /// Nyquist is infinite).  Every place that moves a frequency — the panel's
+    /// slider, the octave buttons, a preset loaded from disk — asks here, so a
+    /// stored file can never produce a filter the engine refuses.
+    pub fn freq_ceiling(&self, limit: f64) -> f64 {
+        if self.kind == FilterKind::BandStop {
+            (limit / 2f64.powf(self.bw_oct / 2.0)).max(10.0)
+        } else {
+            limit
+        }
+    }
+
     pub fn validate(&self) -> Result<(), EqError> {
         if !self.freq.is_finite() || self.freq <= 0.0 {
             return Err(EqError::Filter(FilterError::BadFrequency {
@@ -105,14 +128,28 @@ impl Band {
         if !(biquad::MIN_Q <= self.q && self.q <= biquad::MAX_Q) {
             return Err(EqError::Filter(FilterError::BadQ(self.q)));
         }
+        if !(biquad::MIN_BW_OCT <= self.bw_oct && self.bw_oct <= biquad::MAX_BW_OCT) {
+            return Err(EqError::Filter(FilterError::BadBandwidth {
+                bw: self.bw_oct,
+                min: biquad::MIN_BW_OCT,
+                max: biquad::MAX_BW_OCT,
+            }));
+        }
         if !(biquad::MIN_GAIN_DB <= self.gain_db && self.gain_db <= biquad::MAX_GAIN_DB) {
             return Err(EqError::Filter(FilterError::BadGain(self.gain_db)));
         }
         Ok(())
     }
 
-    /// The `order` biquads of this band, designed at `fs`.
+    /// The biquads of this band, designed at `fs`.
+    ///
+    /// Most shapes are one biquad repeated `order` times; the band-stop is a
+    /// fixed pair of different sections (a fourth-order Butterworth), which is
+    /// why this returns a list rather than one filter and a count.
     pub fn coefs(&self, fs: f64) -> Result<Vec<Coefs>, EqError> {
+        if self.kind == FilterKind::BandStop {
+            return Ok(biquad::bandstop_sections(self.freq, self.bw_oct, fs)?);
+        }
         let c = biquad::design(self.kind, self.freq, fs, self.q, self.gain_db)?;
         Ok(vec![c; self.order.max(1) as usize])
     }
@@ -120,7 +157,7 @@ impl Band {
     /// Level of the half-gain point for the bandwidth read-out.
     pub fn level_db(&self) -> f64 {
         match self.kind {
-            FilterKind::Notch => biquad::NOTCH_LEVEL_DB,
+            FilterKind::Notch | FilterKind::BandStop => biquad::NOTCH_LEVEL_DB,
             FilterKind::LowCut | FilterKind::HighCut => biquad::NOTCH_LEVEL_DB,
             FilterKind::Bell | FilterKind::LowShelf | FilterKind::HighShelf => self.gain_db / 2.0,
         }
@@ -144,6 +181,12 @@ impl Band {
 
     /// `(lower, upper)` crossing frequencies of the half-gain point.
     pub fn crossings(&self, fs: f64) -> Option<(f64, f64)> {
+        if self.kind == FilterKind::BandStop {
+            // By construction these are the -3 dB points, so they are stated
+            // rather than searched for.
+            let (lo, hi) = biquad::bandstop_edges(self.freq, self.bw_oct);
+            return (hi < fs / 2.0).then_some((lo, hi));
+        }
         let coefs = self.coefs(fs).ok()?;
         biquad::crossings_db(&coefs, fs, self.level_db(), self.freq, 10.0, fs / 2.0)
     }
@@ -159,17 +202,37 @@ impl Band {
         }
     }
 
-    /// Bandwidth in Hz (`f0 / Q`).
+    /// Bandwidth in Hz (`f0 / Q`, or the distance between the two edges).
     pub fn bandwidth_hz(&self) -> f64 {
+        if self.kind == FilterKind::BandStop {
+            let (lo, hi) = biquad::bandstop_edges(self.freq, self.bw_oct);
+            return hi - lo;
+        }
         biquad::bandwidth_hz(self.freq, self.q)
     }
 
     /// Bandwidth expressed in octaves, handy for "about half an octave".
     pub fn bandwidth_octaves(&self) -> f64 {
+        if self.kind == FilterKind::BandStop {
+            return self.bw_oct;
+        }
         match self.crossings(48000.0) {
             Some((lo, hi)) => (hi / lo).log2(),
             None => (self.bandwidth_hz() / self.freq).log2(),
         }
+    }
+
+    /// Is this band set by centre frequency plus bandwidth?
+    pub fn uses_bw(&self) -> bool {
+        self.kind == FilterKind::BandStop
+    }
+
+    /// How deep the stop band actually gets, for the panel read-out.  A notch or
+    /// band-stop is zero on the unit circle, so the honest answer is "off the
+    /// scale": what is measured here is the model's own number, not a limit of
+    /// the audio path.
+    pub fn depth_db(&self, fs: f64) -> f64 {
+        self.response_db(self.freq, fs)
     }
 }
 
@@ -236,8 +299,9 @@ impl EqEngine {
     fn fit_bands(&mut self) {
         let limit = self.freq_limit();
         for b in &mut self.bands {
-            if b.freq > limit {
-                b.freq = limit;
+            let ceiling = b.freq_ceiling(limit);
+            if b.freq > ceiling {
+                b.freq = ceiling;
             }
             if b.freq < 10.0 {
                 b.freq = 10.0;
@@ -393,6 +457,7 @@ pub fn band_signature(bands: &[Band], sample_rate: f64) -> u64 {
     for b in bands {
         mix((b.freq * 8.0) as i64 as u64);
         mix((b.q * 64.0) as i64 as u64);
+        mix((b.bw_oct * 512.0) as i64 as u64);
         mix((b.gain_db * 32.0) as i64 as u64);
         mix((b.order as u64) | ((b.enabled as u64) << 8) | ((b.kind as u64) << 16));
     }

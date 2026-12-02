@@ -30,6 +30,8 @@ use crate::dsp::{Band, FilterKind, N_BANDS};
 pub const SCHEMA: u32 = 1;
 /// Name of the factory preset that the first start selects.
 pub const DEFAULT_PRESET_NAME: &str = "Notched Music";
+/// Name of the built-in starting point for the TMNMT measurement.
+pub const TMNMT_PRESET_NAME: &str = "TMNMT band stop";
 /// Name of the automatically remembered state.
 pub const LAST_SETTINGS_NAME: &str = "Last Settings";
 /// Frequency of the factory notch.
@@ -94,6 +96,7 @@ impl Preset {
             kind: FilterKind::Notch,
             freq: DEFAULT_NOTCH_FREQ,
             q: DEFAULT_NOTCH_Q,
+            bw_oct: crate::dsp::biquad::DEFAULT_BW_OCT,
             gain_db: 0.0,
             order: 1,
             enabled: true,
@@ -138,6 +141,25 @@ impl Preset {
     /// All filters bypassed.
     pub fn flat() -> Preset {
         Preset::new("Flat (all filters off)", [Band::off(); N_BANDS])
+    }
+
+    /// Starting point for the TMNMT measurement: one fourth-order band stop on
+    /// the standard 1 kHz test tone, half an octave wide, everything else off.
+    /// Center frequency and bandwidth are the only knobs that shape it.
+    pub fn tmnmt() -> Preset {
+        let mut bands = [Band::off(); N_BANDS];
+        bands[0] = Band {
+            kind: FilterKind::BandStop,
+            freq: 1000.0,
+            bw_oct: crate::dsp::biquad::DEFAULT_BW_OCT,
+            enabled: true,
+            ..Band::off()
+        };
+        let mut p = Preset::new(TMNMT_PRESET_NAME, bands);
+        p.comment = Some(
+            "Fourth-order Butterworth band stop: -3 dB at 841 Hz and 1189 Hz, full stop band, no Q.".to_string(),
+        );
+        p
     }
 
     /// The bands, padded/truncated to exactly `N_BANDS`.
@@ -300,7 +322,7 @@ pub fn load_all() -> Vec<PresetInfo> {
             }
         }
     }
-    for builtin in [Preset::factory(), Preset::flat()] {
+    for builtin in [Preset::factory(), Preset::tmnmt(), Preset::flat()] {
         if !names.iter().any(|n| n == &builtin.name) {
             out.push(PresetInfo {
                 preset: builtin,

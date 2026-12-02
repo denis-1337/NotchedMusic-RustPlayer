@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Filter maths, the filter chain under live changes, and the resampler.
 
+use notchedmusic::dsp::biquad::{self, FilterError, FilterKind};
 use notchedmusic::dsp::resample::Resampler;
-use notchedmusic::dsp::{Band, Chain, Coefs, EqEngine, biquad};
+use notchedmusic::dsp::{Band, Chain, Coefs, EqEngine};
 
 const FS: f64 = 48_000.0;
 
@@ -699,4 +700,181 @@ fn switching_a_big_boost_in_and_out_does_not_click() {
         worst_step < 0.09,
         "largest sample-to-sample jump during a shelf switch: {worst_step:.4}"
     );
+}
+
+// ------------------------------------------------------- the TMNMT shape ---
+
+/// The band stop the TMNMT treatment asks for: fourth-order Butterworth, two
+/// biquads, −3 dB at the octave-symmetric edges, full stop band.
+#[test]
+fn the_band_stop_is_deep_and_its_edges_are_where_the_octaves_say() {
+    const CASES: [(f64, f64); 3] = [(1000.0, 0.5), (440.0, 0.25), (300.0, 1.5)];
+    for &fs in &RATES {
+        for (fc, bw) in CASES {
+            let (lo, hi) = biquad::bandstop_edges(fc, bw);
+            if hi >= fs * 0.5 {
+                continue; // above Nyquist at this rate, nothing to check
+            }
+            let c = biquad::bandstop_sections(fc, bw, fs).expect("design");
+            assert_eq!(c.len(), 2, "two cascaded biquads, not {}", c.len());
+            // The edges are defined as the −3 dB points, so they have to measure
+            // as such — that is the whole point of stating a bandwidth in octaves.
+            for &f in &[lo, hi] {
+                let d = biquad::cascade_response_db(&c, f, fs);
+                assert!(
+                    (d + 3.0103).abs() < 0.05,
+                    "edge {f:.1} Hz of fc {fc} bw {bw} at {fs} Hz: {d:.3} dB"
+                );
+            }
+            let deep = biquad::cascade_response_db(&c, fc, fs);
+            // "Full damping": the stop band is silent, not merely shallow.  How
+            // silent depends on how close the band sits to Nyquist — the bilinear
+            // transform squeezes everything above fc together there — so the bar
+            // is a floor, not the −200 dB the maths can reach in the middle.
+            assert!(
+                deep < -50.0,
+                "stop band of fc {fc} bw {bw} at {fs} Hz only {deep:.1} dB"
+            );
+            // Full depth means the zeros sit exactly on the unit circle at the
+            // centre frequency — minimal phase, no extra all-pass stage.
+            for (i, sec) in c.iter().enumerate() {
+                assert!(
+                    (sec.b2 - sec.b0).abs() < 1e-12,
+                    "section {i} is not zeroed at +-fc: b0 {} b2 {}",
+                    sec.b0,
+                    sec.b2
+                );
+            }
+            // The edge has to be sharp: a twelfth of an octave outside it is
+            // already below the −3 dB point, and half an octave out the music is
+            // untouched again.  (The "24 dB per octave" in the specification is
+            // the roll-off of the Butterworth prototype; a stop band this narrow
+            // in hertz falls much faster than that.)
+            let near = biquad::cascade_response_db(&c, lo / 2f64.powf(1.0 / 12.0), fs);
+            assert!(
+                near < -0.4 && near > -12.0,
+                "a twelfth of an octave below the edge of fc {fc} bw {bw} at {fs}: {near:.2} dB"
+            );
+            let out_lo = biquad::cascade_response_db(&c, lo / 2f64.powf(0.5), fs);
+            assert!(
+                out_lo.abs() < 0.5,
+                "half an octave below the edge: {out_lo:.2} dB — the rest of the music has to survive"
+            );
+            // And the passband has to stay out of the way of the music.
+            let low = biquad::cascade_response_db(&c, (fc / 8.0).max(10.0), fs);
+            let high = biquad::cascade_response_db(&c, (fc * 8.0).min(fs * 0.49), fs);
+            assert!(
+                low.abs() < 0.6 && high.abs() < 1.2,
+                "passband of fc {fc} bw {bw} at {fs}: {low:.2} / {high:.2} dB"
+            );
+            let out_hi = biquad::cascade_response_db(&c, (hi * 2f64.powf(0.5)).min(fs * 0.47), fs);
+            assert!(
+                out_hi.abs() < 0.5,
+                "half an octave above the edge: {out_hi:.2} dB"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_band_stop_refuses_to_be_designed_without_a_bandwidth() {
+    // Q is the wrong knob here; `design` has to say so rather than guess one.
+    let e = biquad::design(FilterKind::BandStop, 1000.0, 48_000.0, 4.0, 0.0)
+        .expect_err("no Q for a band stop");
+    assert!(matches!(e, FilterError::NeedsBandwidth), "{e:?}");
+    // Bandwidths outside a sane range are refused, not clamped into a click.
+    assert!(biquad::bandstop_sections(1000.0, 0.01, 48_000.0).is_err());
+    assert!(biquad::bandstop_sections(1000.0, 9.0, 48_000.0).is_err());
+    // A stop band that would run past Nyquist is refused too.
+    assert!(biquad::bandstop_sections(12_000.0, 1.0, 16_000.0).is_err());
+}
+
+#[test]
+fn a_band_stop_band_in_the_engine_mutes_its_own_tone() {
+    let mut band = Band {
+        kind: FilterKind::BandStop,
+        freq: 1000.0,
+        bw_oct: 0.5,
+        ..Band::off()
+    };
+    band.enabled = true;
+    // The octave numbers are what the panel shows, so they have to agree with
+    // the maths instead of being recomputed from a Q.
+    assert!((band.bandwidth_octaves() - 0.5).abs() < 1e-12);
+    let (lo, hi) = band.crossings(FS).expect("edges");
+    assert!(
+        (lo - 840.9).abs() < 1.0 && (hi - 1189.2).abs() < 1.0,
+        "{lo} {hi}"
+    );
+
+    let mut engine = EqEngine::new(FS, 2);
+    engine.set_band(0, &band).expect("accepted");
+    assert!(
+        engine.response_db(1000.0) < -80.0,
+        "engine {}",
+        engine.response_db(1000.0)
+    );
+    assert!(
+        engine.response_db(400.0).abs() < 0.6,
+        "engine {}",
+        engine.response_db(400.0)
+    );
+
+    // And the audible result, not just the maths: a tone inside the band is
+    // gone, one outside it is not touched.
+    // One pass over the whole buffer: `process` takes frames, and a 12 000 frame
+    // buffer handed 6000 of them leaves the second half untouched.
+    let mut buf = tone(1000.0, 12_000, 0.3);
+    engine.process(&mut buf, 12_000);
+    let out = mono(&buf);
+    // An exact number of periods, so the reading is the amplitude and not a
+    // leak from whatever is next to it.
+    let left = amp_at(&out[4800..11_999], 1000.0, FS);
+    assert!(left < 0.0005, "tone inside the band survived: {left}");
+
+    let mut buf = tone(400.0, 12_000, 0.3);
+    engine.process(&mut buf, 12_000);
+    let out = mono(&buf);
+    let kept = amp_at(&out[4800..11_999], 400.0, FS);
+    assert!((kept - 0.3).abs() < 0.01, "tone outside the band: {kept}");
+}
+
+#[test]
+fn the_frequency_ceiling_of_a_band_stop_is_always_buildable() {
+    // A band stop reaches above its centre, so its ceiling sits lower than the
+    // engine's.  At that ceiling the design must still work at every rate —
+    // otherwise a preset or a rate change could hand the engine a filter it
+    // refuses, and that shows up as an error line instead of as sound.
+    for fs in [
+        8_000.0f64, 11_025.0, 22_050.0, 48_000.0, 96_000.0, 192_000.0,
+    ] {
+        let mut e = EqEngine::new(fs, 2);
+        let limit = e.freq_limit();
+        for bw in [0.25f64, 0.5, 1.0, 1.5, 3.0, 6.0] {
+            let mut band = Band {
+                kind: FilterKind::BandStop,
+                freq: 30_000.0,
+                bw_oct: bw,
+                ..Band::off()
+            };
+            band.enabled = true;
+            let cap = band.freq_ceiling(limit);
+            assert!(cap <= limit, "ceiling {cap:.1} above the limit {limit:.1}");
+            band.freq = cap;
+            let (lo, hi) = biquad::bandstop_edges(cap, bw);
+            assert!(
+                hi < fs / 2.0,
+                "bw {bw} at {fs} Hz: edge {hi:.1} reaches Nyquist"
+            );
+            assert!(
+                band.coefs(fs).is_ok(),
+                "band stop at its own ceiling {cap:.1} Hz (bw {bw}) on {fs} Hz was refused"
+            );
+            assert!(
+                e.set_band(0, &band).is_ok(),
+                "engine refused a band stop at its ceiling {cap:.1} Hz (bw {bw}) on {fs} Hz"
+            );
+            assert!(lo > 0.0 && lo < cap, "lower edge {lo:.1} outside the band");
+        }
+    }
 }

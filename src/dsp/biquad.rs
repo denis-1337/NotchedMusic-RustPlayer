@@ -53,6 +53,12 @@ pub const MAX_F0_RATIO: f64 = 1.0 - 1e-3;
 pub const NOTCH_LEVEL_DB: f64 = -3.010_299_956_639_551_4;
 /// Slope of one biquad section, in dB per octave, for the cut filters.
 pub const SLOPE_DB_PER_OCTAVE: f64 = 12.0;
+/// Narrowest band the TMNMT band-stop accepts, in octaves.
+pub const MIN_BW_OCT: f64 = 0.05;
+/// Widest band there, in octaves.
+pub const MAX_BW_OCT: f64 = 6.0;
+/// The starting point the TMNMT measurement protocol asks for.
+pub const DEFAULT_BW_OCT: f64 = 0.5;
 
 /// Invalid filter parameters.
 #[derive(Error, Debug, Clone, PartialEq)]
@@ -74,6 +80,10 @@ pub enum FilterError {
     BadGain(f64),
     #[error("filter is unstable: pole radius {0} >= 1")]
     Unstable(f64),
+    #[error("bandwidth must be {min}..={max} octaves, got {bw}")]
+    BadBandwidth { bw: f64, min: f64, max: f64 },
+    #[error("this shape is designed from a bandwidth in octaves, not from Q")]
+    NeedsBandwidth,
 }
 
 /// Normalised biquad coefficients (`a0 == 1`).
@@ -172,6 +182,9 @@ pub enum FilterKind {
     /// Band-stop, zero exactly at f0.
     #[default]
     Notch,
+    /// Fourth-order Butterworth band-stop (two biquads) for TMNMT measurements:
+    /// set by centre frequency and bandwidth in octaves, no Q.
+    BandStop,
     /// Peaking boost/cut.
     Bell,
     /// Boost/cut of everything below f0.
@@ -186,8 +199,9 @@ pub enum FilterKind {
 
 impl FilterKind {
     /// Every shape there is, in the order the menu offers them.
-    pub const ALL: [FilterKind; 6] = [
+    pub const ALL: [FilterKind; 7] = [
         FilterKind::Notch,
+        FilterKind::BandStop,
         FilterKind::Bell,
         FilterKind::LowShelf,
         FilterKind::HighShelf,
@@ -198,6 +212,7 @@ impl FilterKind {
     pub fn label(self) -> &'static str {
         match self {
             FilterKind::Notch => "Notch",
+            FilterKind::BandStop => "Band stop (TMNMT)",
             FilterKind::Bell => "Bell",
             FilterKind::LowShelf => "Low shelf",
             FilterKind::HighShelf => "High shelf",
@@ -210,6 +225,7 @@ impl FilterKind {
     pub fn key(self) -> &'static str {
         match self {
             FilterKind::Notch => "notch",
+            FilterKind::BandStop => "bandstop",
             FilterKind::Bell => "bell",
             FilterKind::LowShelf => "lowshelf",
             FilterKind::HighShelf => "highshelf",
@@ -226,6 +242,11 @@ impl FilterKind {
         )
     }
 
+    /// Shapes that are set by a bandwidth in octaves instead of a Q.
+    pub fn uses_bandwidth(self) -> bool {
+        matches!(self, FilterKind::BandStop)
+    }
+
     /// One-sided shapes, where f0 is a corner rather than a centre.
     pub fn is_cut(self) -> bool {
         matches!(self, FilterKind::LowCut | FilterKind::HighCut)
@@ -235,6 +256,7 @@ impl FilterKind {
     pub fn hint(self) -> &'static str {
         match self {
             FilterKind::Notch => "Notch (cut out one tone)",
+            FilterKind::BandStop => "Band stop, 4th order (TMNMT: tone band)",
             FilterKind::Bell => "Bell (boost or cut a band)",
             FilterKind::LowShelf => "Low shelf (bass up/down)",
             FilterKind::HighShelf => "High shelf (treble up/down)",
@@ -432,12 +454,107 @@ pub fn design(
 ) -> Result<Coefs, FilterError> {
     match kind {
         FilterKind::Notch => notch(freq, fs, q),
+        // Two sections, and it is the bandwidth that is asked for, not a Q:
+        // see `bandstop_sections`.  Refuse here rather than build half of it.
+        FilterKind::BandStop => Err(FilterError::NeedsBandwidth),
         FilterKind::Bell => bell(freq, fs, q, gain_db),
         FilterKind::LowShelf => lowshelf(freq, fs, q, gain_db),
         FilterKind::HighShelf => highshelf(freq, fs, q, gain_db),
         FilterKind::LowCut => lowcut(freq, fs, q),
         FilterKind::HighCut => highcut(freq, fs, q),
     }
+}
+
+/// The two -3 dB edges of a band with centre `fc` and width `bw` octaves:
+/// `fc * 2^(-bw/2)` and `fc * 2^(+bw/2)`.
+pub fn bandstop_edges(fc: f64, bw: f64) -> (f64, f64) {
+    (
+        fc * 2f64.powf(-bw / 2.0),
+        fc * 2f64.powf(bw / 2.0).min(f64::MAX / 2.0),
+    )
+}
+
+/// Butterworth band-stop of the fourth order: two cascaded biquads, 24 dB per
+/// octave on both skirts, and *minimal phase* — the zeros sit exactly on the
+/// unit circle at ±fc, which is what makes the stop band come out silent
+/// instead of the mirrored zeros of an all-stop.
+///
+/// Built from the analogue prototype rather than from a cookbook table: push the
+/// second-order Butterworth low-pass `1/(s² + √2·s + 1)` through the band-stop
+/// transform `s → (s² + w0²)/(B·s)`.  Each of its two poles then yields one
+/// conjugate pair, i.e. one biquad, and the pair's damping is what fixes the
+/// bandwidth — `Q` never enters.  Both edges are prewarped with the same `tan()`
+/// constant that the bilinear substitution uses, so the -3 dB points land where
+/// they were asked for at every sample rate.
+pub fn bandstop_sections(fc: f64, bw: f64, fs: f64) -> Result<Vec<Coefs>, FilterError> {
+    validate(fc, fs, 1.0, 0.0)?;
+    if !bw.is_finite() || !(MIN_BW_OCT..=MAX_BW_OCT).contains(&bw) {
+        return Err(FilterError::BadBandwidth {
+            bw,
+            min: MIN_BW_OCT,
+            max: MAX_BW_OCT,
+        });
+    }
+    let (fl, fh) = bandstop_edges(fc, bw);
+    if fh.is_nan() || fh >= fs / 2.0 {
+        return Err(FilterError::BadFrequency {
+            freq: fh,
+            min: 0.0,
+            max: fs / 2.0,
+            fs,
+        });
+    }
+    // Pre-warp both edges with the *same* constant the bilinear substitution
+    // uses.  That is the whole trick behind "the −3 dB points sit where they
+    // were asked for": in the warped domain the Butterworth band stop has its
+    // −3 dB points exactly at ±B/2 around w0, and warping pulls them back onto
+    // the frequencies the user typed in, at any sample rate.
+    let warp = |f: f64| (std::f64::consts::PI * f / fs).tan();
+    let (bl, bh) = (warp(fl), warp(fh));
+    let (band, w0) = (bh - bl, (bl * bh).sqrt());
+    if band <= 0.0 || !band.is_finite() || !w0.is_finite() {
+        return Err(FilterError::BadBandwidth {
+            bw,
+            min: MIN_BW_OCT,
+            max: MAX_BW_OCT,
+        });
+    }
+    // Two of the four band-stop poles are the roots of s² + c₁·s + w0² with
+    // c₁ = B(1 + i)/√2 (that is the Butterworth pair √2/2·(−1 ± i) pushed
+    // through the band-stop transform); the *other* root of the same quadratic
+    // belongs to the second biquad.  Taking one root from each conjugate
+    // quadratic instead — the obvious shortcut — yields two identical, wrong
+    // sections whose cascade drifts several dB in the pass band.
+    let u = band / std::f64::consts::SQRT_2;
+    // c₁² = (iu + u)² = 2i·u², so the discriminant is real-and-imaginary clean:
+    let (d_re, d_im) = (-4.0 * w0 * w0, band * band);
+    let modulus = (d_re * d_re + d_im * d_im).sqrt().sqrt();
+    let angle = d_im.atan2(d_re) / 2.0;
+    let (sq_re, sq_im) = (modulus * angle.cos(), modulus * angle.sin());
+    let mut out = Vec::with_capacity(2);
+    for sign in [1.0f64, -1.0] {
+        let re = (-u + sign * sq_re) / 2.0;
+        let im = (-u + sign * sq_im) / 2.0;
+        // Each section pairs its pole with that pole's conjugate, so its
+        // constant term is |r|² and not w0²: they differ, and forcing w0² here
+        // is what puts a pole outside the unit circle.
+        let w = re * re + im * im;
+        // g·(s² + w0²) with g = |r|/w0 keeps this section at 0 dB at both ends
+        // of the band; the zeros of both sections sit at exactly ±fc, which is
+        // why the stop band is silent rather than merely deep.
+        let g = w.sqrt() / w0;
+        let a0 = 1.0 - 2.0 * re + w;
+        let c = Coefs {
+            b0: g * (1.0 + w0 * w0) / a0,
+            b1: 2.0 * g * (w0 * w0 - 1.0) / a0,
+            b2: g * (1.0 + w0 * w0) / a0,
+            a1: 2.0 * (w - 1.0) / a0,
+            a2: (1.0 + 2.0 * re + w) / a0,
+        };
+        c.check_stable()?;
+        out.push(c);
+    }
+    Ok(out)
 }
 
 /// Combined response of a cascade in dB.

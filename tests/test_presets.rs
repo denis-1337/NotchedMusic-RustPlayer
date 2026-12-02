@@ -29,6 +29,7 @@ fn json_survives_a_round_trip() {
         gain_db: -4.5,
         order: 2,
         enabled: true,
+        ..Band::off()
     };
     p.volume = Some(0.8);
     p.knee = Some(0.9);

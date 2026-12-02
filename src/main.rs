@@ -699,6 +699,50 @@ fn selftest() -> Result<(), String> {
     {
         return Err("a stream that ran dry during playback was not counted".into());
     }
+
+    // 14. The band stop the TMNMT treatment is built on: −3 dB exactly at the two
+    //     octave-symmetric edges, silent in its own middle, and the music half an
+    //     octave outside the band left alone.
+    for fs in RATES {
+        for (fc, bw) in [(1000.0f64, 0.5f64), (440.0, 1.0)] {
+            let (lo, hi) = biquad::bandstop_edges(fc, bw);
+            if hi >= fs * 0.5 {
+                continue; // no room for this band at this rate
+            }
+            let c = biquad::bandstop_sections(fc, bw, fs)
+                .map_err(|e| format!("{fs} Hz band stop: {e}"))?;
+            if c.len() != 2 {
+                return Err(format!(
+                    "band stop at {fc} Hz is {} sections, want two cascaded biquads",
+                    c.len()
+                ));
+            }
+            for &f in &[lo, hi] {
+                let d = biquad::cascade_response_db(&c, f, fs);
+                if (d + 3.0103).abs() > 0.05 {
+                    return Err(format!(
+                        "band stop fc {fc} bw {bw} at {fs} Hz: {d:+.2} dB at the {f:.1} Hz edge, want −3.01"
+                    ));
+                }
+            }
+            let middle = biquad::cascade_response_db(&c, fc, fs);
+            if middle > -50.0 {
+                return Err(format!(
+                    "band stop fc {fc} bw {bw} at {fs} Hz only {middle:.1} dB in its own middle"
+                ));
+            }
+            for (what, f) in [("below", lo / 2f64.sqrt()), ("above", hi * 2f64.sqrt())] {
+                if f < fs * 0.5 {
+                    let d = biquad::cascade_response_db(&c, f, fs);
+                    if d.abs() > 0.5 {
+                        return Err(format!(
+                            "band stop fc {fc} bw {bw} at {fs} Hz: {d:+.2} dB half an octave {what}"
+                        ));
+                    }
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -799,10 +843,10 @@ fn report() {
     }
 
     println!();
-    println!("Six shapes at the rates a card can be set to — each at its own frequency");
+    println!("Seven shapes at the rates a card can be set to — each at its own frequency");
     println!(
-        "{:>8}  {:>7}  {:>9}  {:>10}  {:>11}  {:>10}",
-        "rate", "f0", "notch", "cut at f0", "shelf at f0", "probe max"
+        "{:>8}  {:>7}  {:>9}  {:>10}  {:>11}  {:>10}  {:>10}",
+        "rate", "f0", "notch", "cut at f0", "shelf at f0", "stop at fc", "probe max"
     );
     for fs in [
         8_000.0f64, 16_000.0, 22_050.0, 44_100.0, 48_000.0, 96_000.0, 192_000.0,
@@ -813,14 +857,39 @@ fn report() {
         let hc = biquad::highcut(f0, fs, 0.707).unwrap();
         let ls = biquad::lowshelf(f0, fs, 0.707, 9.0).unwrap();
         let hs = biquad::highshelf(f0, fs, 0.707, 9.0).unwrap();
+        let stop = biquad::bandstop_sections(f0, 0.5, fs).unwrap();
         println!(
-            "{:>8.0}  {:>7.0}  {:>9}  {:>10.2}  {:>11.2}  {:>10.0}",
+            "{:>8.0}  {:>7.0}  {:>9}  {:>10.2}  {:>11.2}  {:>10}  {:>10.0}",
             fs,
             f0,
             depth(n.response_db(f0, fs)),
             lc.response_db(f0, fs).max(hc.response_db(f0, fs)),
             ls.response_db(f0, fs).max(hs.response_db(f0, fs)),
+            depth(biquad::cascade_response_db(&stop, f0, fs)),
             notchedmusic::dsp::pump::probe_limit(fs)
+        );
+    }
+
+    println!();
+    println!("Band stop for TMNMT — centre 1000 Hz, bandwidth given in octaves");
+    println!(
+        "{:>9}  {:>9}  {:>9}  {:>10}  {:>12}",
+        "bw (oct)", "−3 dB lo", "−3 dB hi", "at centre", "½ oct outside"
+    );
+    for bw in [0.25f64, 0.5, 1.0, 1.5] {
+        let c = biquad::bandstop_sections(1000.0, bw, FS).unwrap();
+        let (lo, hi) = biquad::bandstop_edges(1000.0, bw);
+        println!(
+            "{:>9.2}  {:>9.1}  {:>9.1}  {:>10}  {:>12.2}",
+            bw,
+            lo,
+            hi,
+            depth(biquad::cascade_response_db(&c, 1000.0, FS)),
+            biquad::cascade_response_db(&c, lo / 2f64.sqrt(), FS).max(biquad::cascade_response_db(
+                &c,
+                hi * 2f64.sqrt(),
+                FS
+            ))
         );
     }
 

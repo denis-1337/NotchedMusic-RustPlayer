@@ -23,12 +23,18 @@ Everything fits in one window; the filter area scrolls if the window is short (s
 room than three did), and the playlist panel can be widened by dragging its border.
 
 The `View` menu offers `Playlist` (`Ctrl+P`) and `Sliders in the filters`.  The window is designed
-down to **520 × 400**: under 720 px the transport becomes two rows and the volume a number you can
-type, under 760 px the status line does the same, and when a filter panel would get narrower than
-about 185 px the filters switch to two columns with drag values instead of sliders.  With room to
-spare the six panels sit in one row; in a normal window they use three columns and two rows.
-`--size 800x600` starts the program at a chosen size, and the layout test renders 520 × 400,
-700 × 500, 900 × 620 and 1400 × 900 and complains if anything is painted past the window edge.
+down to **470 × 330** (that is also the smallest it will accept): under 720 px the transport becomes
+two rows and the volume a number you can type, under 760 px the status line does the same, and when a
+filter panel would get narrower than about 185 px the filters lose their sliders and the unit and
+second decimal of the frequency field.  How the six panels are arranged follows the window height:
+below 780 px they all share **one row**, because two rows of panels plus a readable curve is more
+height than a small screen has; above that they use three columns and two rows unless the window is
+wide enough (1230 px) for one row of six.  The curve then takes exactly the height the panels do not
+need, so resizing the window does not leave a dead strip under the filters.  The built-in file dialog
+and the device list size themselves to the screen as well, which is what keeps them off the taskbar on
+a 1366 × 768 laptop.  `--size 800x600` starts the program at a chosen size, and the layout test
+renders 470 × 330, 520 × 400, 700 × 500, 900 × 620 and 1400 × 900 and complains if anything is painted
+past the window edge.
 
 ## Playing
 
@@ -57,6 +63,7 @@ Everything you do is audible immediately, in all six at once.
 | Kind | What it does |
 |---|---|
 | **Notch** | removes one narrow band, leaves everything else alone |
+| **Band stop (TMNMT)** | removes a whole band of stated width, always to silence; no Q, no gain |
 | **Bell** | boosts or cuts a band centred on f0 |
 | **Low shelf** | turns the bass up or down below f0, flat above |
 | **High shelf** | turns the treble up or down above f0, flat below |
@@ -69,12 +76,12 @@ every sample rate, which is checked for rates from 8 kHz to 192 kHz.
 
 | Control | What it does |
 |---|---|
-| **Kind** | the six shapes above; the panel below the controls says what the current one is for |
-| **freq** | Drag the number for 1 Hz steps, hold **Alt** for 0.01 Hz steps, or click and type it exactly.  The slider under it is the logarithmic overview.  **÷2** and **×2** move it one octave at a time. |
-| **freq** | Drag the number for 1 Hz steps, hold **Alt** for 0.01 Hz steps, or click it and type the value exactly.  The slider under it is the logarithmic overview. |
+| **Kind** | the seven shapes above; the panel below the controls says what the current one is for |
+| **freq** | Drag the number for 1 Hz steps, hold **Alt** for 0.01 Hz steps, or click and type it exactly.  The slider under it is the logarithmic overview.  **÷2** and **×2** move it one octave at a time, always relative to the value the filter has now.  On a narrow panel the unit and the second decimal disappear, and the octave buttons share their row with Q. |
 | **Q** | Width.  High Q = narrow.  Measured for a notch at 4 kHz: `Q 1` → 2505…6256 Hz, `Q 2.8` → 3370…4734 Hz (about half an octave), `Q 8` → 3767…4246 Hz.  The panel prints the width under the value.  For the four other shapes Q is the *slope*: `0.707` is the smooth textbook curve, higher Q makes the transition steeper and adds a little ringing. |
-| **order** | 1…4: the same filter several times in a row.  A notch gets much deeper and a little wider (at 2 kHz/Q 1: 1239…3210 Hz for order 1, 751…5177 Hz for order 4); a shelf or cut twice as many times rolls off twice as hard. |
-| **gain** | Bell and the two shelves, −48…+48 dB.  Greyed out for a notch and for the cuts, which always cut. |
+| **order** | 1…4: the same filter several times in a row.  A notch gets much deeper and a little wider (at 2 kHz/Q 1: 1239…3210 Hz for order 1, 751…5177 Hz for order 4); a shelf or cut twice as many times rolls off twice as hard.  A band stop is fixed at two stages and shows no order choice. |
+| **band** | Only for a band stop: the width in octaves between the two −3 dB points, 0.25…1.5 in the panel (a preset file may carry 0.05…6).  The panel prints the two frequencies under it. |
+| **gain** | Bell and the two shelves, −48…+48 dB.  Not offered for a notch, a band stop or the cuts, which always cut. |
 
 Changes take effect while the music plays — no restarting, no re-encoding, no click.  Use the checkbox
 in a panel's header (or `Filters` in the menu bar) to switch a single filter off temporarily, and `B`
@@ -87,6 +94,24 @@ music sounds dull *and* boomy, that is a job for the shelves rather than more no
 8 kHz with +3 dB and a low shelf at 150 Hz with −2 dB costs almost nothing in the middle.  Rumble from
 a vinyl rip or a live recording goes away with a **low cut** at 40 Hz, hiss with a **high cut** at
 16 kHz — both are gentler than a bell because nothing in the range you care about is touched.
+
+**Band stop for TMNMT.**  For tinnitus retraining the shape you want is usually not a narrow notch but a
+band that is really gone: a **band stop**.  It is a minimal-phase Butterworth band stop of the fourth
+order, built as two biquad stages in 64-bit float, and it is always fully damped — there is no depth to
+set.  You give it two numbers: the centre frequency and the bandwidth in octaves.  The bandwidth is the
+distance between the two −3 dB points, `flow = fc · 2^(−bw/2)` and `fhigh = fc · 2^(+bw/2)`, so a stop
+at 1000 Hz with 0.5 octaves removes 841…1189 Hz completely and is back at 0 dB a fraction of an octave
+outside that (measured: −0.05 dB half an octave past the edge).  Half an octave is the sensible default;
+0.25 leaves more music standing, 1.0 or 1.5 covers several harmonics of one tone at once.  Compare with
+the panel's own checkbox (or `B`) rather than with a second preset — the coefficients are recomputed the
+moment you move a control, so switching is instant.  The built-in preset **TMNMT band stop** starts you
+off with 1000 Hz / 0.5 octaves and all other bands off.
+
+One limit is physical: the upper edge has to stay below Nyquist, so a wide stop cannot sit high.  The
+frequency field of a band stop simply stops at `fc = limit / 2^(bw/2)` — with a 48 kHz output and 1.5
+octaves that is about 13.1 kHz, with an 8 kHz output and 0.5 octaves about 3.3 kHz.  Presets that ask
+for the impossible (written on a machine with a higher rate) are pulled down to the highest buildable
+centre instead of failing.
 
 **Watch the total.**  Six bands can ask for far more level than the signal has.  When the chain wants
 more than about +6 dB the filter area prints a warning, because that is the point where the output
@@ -102,6 +127,11 @@ The plot on the right is the summed response of all six filters, 20 Hz to 20 kHz
 * Click a handle or a panel to select a filter; the selected panel is highlighted.
 * A thin red line marks the probe frequency, so you see exactly where the tone sits relative to your
   notches.
+* Every enabled filter's own centre frequency is one of the drawn samples (for a band stop, both of its
+  −3 dB points as well, which are printed under the bandwidth field).  Without that, a deep narrow hole
+  can fall between two of the ~1230 log steps and be drawn far too shallow: a −286 dB notch at 4 kHz once
+  looked like a −30 dB dip because the nearest sample sat 8 Hz away.  The filter was always that deep; the
+  curve just missed the bottom.
 * The curve is drawn from the same maths the audio engine uses, so what you see is what you hear.
 
 ## Finding the frequency that bothers you
@@ -137,7 +167,8 @@ If you already know your frequency from an audiogram or an app, skip straight to
 ## Presets
 
 * `Presets` in the menu bar lists the built-in presets and everything you saved yourself; `*` marks
-  what is currently active.  Built-in: **Notched Music** (notch 4000 Hz, Q 2.8, order 1) and
+  what is currently active.  Built-in: **Notched Music** (notch 4000 Hz, Q 2.8, order 1),
+  **TMNMT band stop** (band stop 1000 Hz, 0.5 octaves, everything else off) and
   **Flat (all filters off)**.
 * `Save current as…` (`Ctrl+Shift+S`) stores filters, volume and probe into
   `~/.config/notchedmusic/presets/<name>.json`.  A preset with the same name as a built-in one
@@ -200,7 +231,8 @@ start · `1`…`6` select filter · `[` / `]` probe one octave down/up · `Up`/`
 | A track change sounds like a short gap | The next track is prefetched, so this should not happen with local files.  It can on a slow network share; the prefetch simply does not finish in time. |
 | A track will not play | `--list-presets`/the error message in the status bar tells you what the decoder said.  Unusual containers (some `.m4a` with DRMs) cannot be read; everything you bought as plain MP3/AAC/FLAC works. |
 | Playlist shows file names instead of titles | The background tag reader has not got there yet, or the file has no tags. |
-| Window looks cramped | `Ctrl+P` hides the playlist, `View → Sliders in the filters` removes the sliders, and the filter row scrolls.  The layout is checked down to 520 × 400; the window size is remembered. |
+| The curve shows a notch that is much shallower than the numbers | It is the curve, not the filter: the exact centre frequency is drawn as its own sample now, so the hole reaches its real depth.  Check with `notched-music --report`, which prints the measured depth. |
+| Window looks cramped | `Ctrl+P` hides the playlist, `View → Sliders in the filters` removes the sliders, and the filter area scrolls.  The layout is checked down to 470 × 330; the window size is remembered. |
 | Everything sounds muffled | You probably have a wide bell with negative gain or several notches stacked.  Press `B` to compare with and without filters. |
 
 ## What this player deliberately does not do

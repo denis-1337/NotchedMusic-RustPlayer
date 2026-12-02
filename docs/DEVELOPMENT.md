@@ -35,7 +35,7 @@ file ──decode/mod.rs──▶ f32 stereo @ file rate
                                                    ▼
 audio callback (real time, "nm-drain" only when silent)
       dsp/pump.rs   gain ramp + probe tone + soft clip
-      dsp/chain.rs  24 biquads (6 filters × up to 4 orders)
+      dsp/chain.rs  24 biquads (6 filters × up to 4 orders; a band stop always uses 2)
                                                    ▼
                     cpal output device
 ```
@@ -112,6 +112,36 @@ st[1] = c[2]*x - c[4]*y;
   from 8 to 192 kHz.
 * The band's `q` doubles as a shelf's *slope*: `shelf_damping()` maps it to `S = q/0.7071` (clamped to
   0.1…8) and gives pole and zero the same damping, so `q 0.707` is the textbook S = 1 shelf.
+* **Band stop for TMNMT** (`biquad::bandstop_sections`, `bandstop_edges`): a fourth-order Butterworth
+  band stop as exactly two cascaded biquads, asked for by centre frequency and bandwidth in octaves
+  (`MIN_BW_OCT 0.05 … MAX_BW_OCT 6.0`, panel 0.25…1.5, `DEFAULT_BW_OCT 0.5`).  The two −3 dB points are
+  defined in the digital domain as `flow = fc·2^(−bw/2)` and `fhigh = fc·2^(+bw/2)` and then prewarped
+  (`bl = tan(π·flow/fs)`, `bh = tan(π·fhigh/fs)`, `B = bh − bl`, `w0² = bl·bh`), which makes the *measured*
+  edges exactly −3.01 dB instead of the few dB the analog-definition shortcut loses on a wide band.
+  The two sections are the two roots of the Butterworth line `s² + c₁s + w0²` with
+  `c₁ = B(1+i)/√2`; each section is `(s² + w0²)/(s² − 2σs + W)`, i.e. the zeros are put at ±fc by hand
+  and only the pole pair comes from the root, with section gain `g = √W/w0` so the passband stays at
+  0 dB.  Three traps in that, all of them hit here:
+  * the constant term of a section is `W = |r|²`, **not** `w0²` — using `w0²` puts a pole outside the
+    unit circle and `check_stable()` rightly refuses it (`filter is unstable: pole radius
+    1.000930626736707 > 1`, which is what a preset once showed in the status line);
+  * the two sections must both be taken from the *same* quadratic's conjugate root pair; picking one
+    root from each of the two quadratics yields two identical sections and a response that is not a
+    stop band;
+  * `b0 == b2` is the check for minimal phase (zeros at ±fc), and the analytic reference to compare
+    against is `|H|² = 1/(1+Ω⁴)` with `Ω = Bω/|ω² − w0²|` — its reciprocal describes a band *pass* and
+    will make a correct implementation look wrong.
+  The order is fixed at two stages, so the panel shows no `order` and no `gain`; `Band::uses_bw()` is
+  what the GUI asks instead of `uses_q()`.  "24 dB per octave" is the slope of the *prototype* near the
+  band edge: the realised digital skirt is far sharper (−3.01 dB at the edge, −1.2 dB a twelfth of an
+  octave out, −0.05 dB half an octave out at 0.5 octaves), which the tests assert as measured numbers
+  rather than as the textbook figure.
+* **A band stop cannot be asked for the impossible.**  `Band::freq_ceiling(limit)` returns the highest
+  centre frequency that still leaves its upper edge under the limit
+  (`limit / 2^(bw/2)`, 10 Hz floor); every other shape just gets `limit`.  `EqEngine::fit_bands`,
+  `Player::apply_preset` and the panel's `DragValue`/`÷2`/`×2` all use it, so a preset written on a
+  192 kHz machine loads on an 8 kHz output with the stop pulled down to a buildable centre instead of
+  failing with "filter is unstable".
 * `EqEngine::peak_boost_db()` sweeps the whole chain and reports the biggest lift.  Above ~6 dB the
   soft clipper starts folding peaks and the panel says so in the filter area — the honest answer to
   "it crackles sometimes" is often simply that six bands of boost do not fit into ±1.0.
@@ -183,15 +213,38 @@ Things that are not obvious:
   `Slider` takes `spacing.slider_width` when it is not given a size, so `probe_panel` now receives the
   panel width and derives both slider widths from it.
 * `Ui::columns(n, …)` divides its own `available_width()` — a width handed in by the caller is
-  ignored.  `filters_per_row()`/`filters_narrow()` decide the column count (6 above 3·410 px, else 3,
-  2 in the compact mode), each column is capped with
-  `column.set_max_width(column.available_width())`, and the scroll area is handed `central_w - 14.0`.
+  ignored.  `filter_columns(width, height, sliders)` decides the column count: 2 in the compact mode,
+  otherwise **6 in one row whenever the window is shorter than `TALL_ENOUGH_FOR_TWO_ROWS = 780` px**
+  (two rows of panels plus a readable curve is more height than the small target screens have), 6 above
+  3·410 px, else 3; `filters_per_row()` is the same function with an infinite height and is what the
+  tests use.  Each column is capped with `column.set_max_width(column.available_width())`, and the
+  scroll area is handed `central_w - 14.0`.
+* The curve and the filter area split the remaining height by a **measured** number, not a fixed share:
+  the filter scroll area records `content_h = ui.min_rect().height()` after drawing panels and probe
+  row into `App::filter_h`, and the next frame gives the plot `room − filter_h − 14` (clamped to
+  70…0.78·room).  Two traps: `ScrollArea`'s `inner_rect.height()` is the *clipped viewport*, so using it
+  makes the measurement circular and leaves a dead strip under the filters; and the panels must be told
+  the height of the whole area (`room`), never what is left under the curve, or the two feed back into
+  each other and the layout flips between frames.
+* A panel row that is wider than its column is **clipped**, not wrapped: `Ui::horizontal` never wraps.
+  The octave buttons and Q therefore live in one `horizontal_wrapped` row that is only combined when
+  `width / per_row >= 160` px, and on a narrow panel the frequency field drops its " Hz" suffix and its
+  second decimal.  What a narrow panel does *not* draw at all: the gain row of a shape that has no gain
+  (a disabled slider used to cost a whole row in six of the seven shapes).
 * Painting the response plot is the most expensive thing this window does: up to 4000 points per
   curve, six curves plus their sum, each point a biquad cascade on the unit circle.  `plot::Curves`
   caches the dB values and only maps them to pixels again; its key is
   `dsp::band_signature(bands, sample_rate)` mixed with the *point count*, not the pixel width,
   because `freq_at_step()` is width-independent.  Six hot bands at 1400 × 900 measured 0.692 ms per
   painted frame before the cache and 0.220 ms after, and no frame allocates a curve any more.
+* A log grid of ~1230 points **misses narrow holes**: a Q 8 notch at 4 kHz is −285.7 dB deep, but the
+  nearest grid point was 4007.76 Hz and the drawn depth was −29.8 dB — the same filter looked ten times
+  shallower at 4 kHz than at 440 Hz, which is exactly how it was reported by a user.  `plot::step_of()`
+  plus `Curves::anchor()` therefore force every enabled filter's own centre frequency (and both
+  `bandstop_edges()` of a band stop) onto the closest sample.  Same at the audio side:
+  `amp_at()`-style measurements must use a window with an exact number of periods, and
+  `EqEngine::process(&mut buf, frames)` counts **frames**, so handing it half of the buffer's frame
+  count filters half of it twice and leaves the other half raw.
 * Because of all that, a container's plain **background** rectangle can still hang a few pixels past
   the window edge while everything inside it is fine: the background is painted over the container's
   full extent and egui clips it at the window, so nothing is lost.  `tests/test_layout.rs` therefore
@@ -247,28 +300,35 @@ NM_TEST_MUSIK=/path/to/music cargo test         # decode tests against real file
 NM_TEST_MUSIK=/path/to/music cargo test --release
 ```
 
-43 tests: `tests/test_dsp.rs` (biquad against analytic values for **all six shapes at ten sample
+49 tests: `tests/test_dsp.rs` (biquad against analytic values for **all seven shapes at ten sample
 rates**, chain == direct cascade, live switching stays click-free, switching a +12 dB low shelf never
 steps more than 0.09 per frame, the six-band chain at maximum boost stays finite and inside the
-clipper, the probe tone plays the frequency it claims at every rate, octave buttons clamp below
-Nyquist, resampler length and aliasing, impossible filters refused), `tests/test_ring.rs` (a track
+clipper, the band stop's −3 dB edges against the octave formula, its depth, `b0 == b2`, exactly two
+sections, its refusal to be designed without a bandwidth, and the tone inside its band really vanishing
+through the engine, `freq_ceiling()` buildable at every rate and bandwidth, the probe tone playing the
+frequency it claims at every rate, octave buttons clamping below Nyquist, resampler length and
+aliasing, impossible filters refused), `tests/test_ring.rs` (a track
 change really throws away what was still buffered, only a starved stream counts as a dropout, the
 buffer really is 2 s with 0.5 s kept in reserve),
 `tests/test_presets.rs` (factory preset, JSON round trip, tolerant loading, broken file reported, last
 settings file), `tests/test_decode.rs` (header peek, full decode length, "audio actually moves",
 chunk-wise reading, seeking, unsupported files, error messages — skipped when no music is configured),
 `tests/test_player.rs` (factory preset is live, filters survive an output change, bad bands are
-reported without a sound device), `tests/test_contention.rs` (the status line may never wait for the
+reported without a sound device, a band stop preset written on a faster machine is pulled to a
+buildable centre on a slower one), `tests/test_layout.rs` (stated minimum window size, the column rule
+at short and tall heights, and rendering 470 × 330 up to 1400 × 900 without painting content past the
+edge), `tests/test_contention.rs` (the status line may never wait for the
 audio mutex, the level numbers come out of the callback, the boost warning is computed from the
 interface's band mirror, and six seconds of interface work while real music plays leaves zero dropouts
 and zero waiting callbacks), `tests/test_output.rs` (three seconds through the real device with
 zero dropouts, plus the busy-window test described above; both skip on machines without a device).
 
-`--selftest` runs the same checks as 13 numbered steps without a test harness, and is what CI runs
-first: shapes per rate, probe frequency/level per rate, probe past player and filters, honest dropout
-counting.  `--report` prints the numbers the README quotes, including one row per sample rate for all
-six shapes (`cut at f0` −3.01 dB, `shelf at f0` exactly half the set gain) and the highest probe
-frequency each rate allows.
+`--selftest` runs the same checks as 14 numbered steps without a test harness, and is what CI runs
+first: shapes per rate, the band stop per rate (two sections, both edges, depth), probe
+frequency/level per rate, probe past player and filters, honest dropout counting.  `--report` prints
+the numbers the README quotes, including one row per sample rate for all seven shapes (`cut at f0`
+−3.01 dB, `shelf at f0` exactly half the set gain, `stop at fc` for the band stop), the band stop's
+edge and depth table for 0.25…1.5 octaves, and the highest probe frequency each rate allows.
 
 **Dropout accounting** (`AudioCore::render`): a block that got less than it asked for counts as an
 underrun once at least two blocks have been delivered since the last `reset()`.  Counting only
@@ -349,16 +409,22 @@ libraries egui needs at runtime (deliberately **no** `libfuse2`), then `cargo cl
 `cargo test`, `cargo run --release -- --selftest`, `cargo run --release -- --report`, `./build.sh`,
 and `dist/*` as an artifact.  Afterwards the pipeline runs every artifact the way a user would: the
 unpacked binary with `--selftest`, `install.sh --check`, `sh dist/*.run` into a scratch directory, and
-the AppImage with `--version`, `--selftest` and a screenshot under xvfb.  A tag push runs the same
+the AppImage with `--version`, `--selftest` and a screenshot under xvfb.  The documentation pictures
+come from the same pipeline: `--shot` at 1400 × 900, at 1800 × 1128 and with the `TMNMT band stop`
+preset at 1150 × 720, giving `docs/oberflaeche.png`, `docs/filter_und_probenton.png` and
+`docs/tmnmt_band_stop.png`; the small sizes 900 × 620, 520 × 400 and 470 × 330 are rendered as well, so
+a layout regression arrives as a picture instead of as a bug report.  A tag push runs the same
 pipeline, which is what produces the release files.  There is no audio device in the runner, so the
 tests that want one step aside instead of failing.
 
 ## Where this implementation comes from
 
 This repository is the only one; it replaced an earlier prototype that used the same maths.
-What stayed compatible on purpose: the preset JSON (`schema: 1`, three bands with
-`kind/freq/q/gain_db/order/enabled`), so files already sitting in `~/.config/notchedmusic/presets/`
-still load, and the notion of a "Last Settings" state written on a 900 ms debounce.
+What stayed compatible on purpose: the preset JSON (`schema: 1`, bands with
+`kind/freq/q/gain_db/order/enabled`, plus `bw_oct` for a band stop which defaults to 0.5 when the field
+is missing), so files already sitting in `~/.config/notchedmusic/presets/`
+still load, and the notion of a "Last Settings" state written on a 900 ms debounce.  A file with three
+bands is still fine: `Preset` carries a `Vec<Band>` and the missing bands are added as disabled.
 What is deliberately different now: no ffmpeg (the decoder is built in), egui instead of a toolkit
 with system packages (hence ASCII-only labels), the device list comes from ALSA rather than
 PulseAudio, and settings live in `settings.json` *and* `last-settings.json` instead of a

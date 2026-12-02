@@ -18,13 +18,16 @@ Written in Rust. One binary, no Python, no ffmpeg, no Qt, no web runtime.
 
 ## What it does
 
-* **Six filters in series**, each of them one of six shapes:
+* **Six filters in series**, each of them one of seven shapes:
   * a **notch** (band-stop) that removes one tone,
+  * a **band stop for TMNMT** — a fourth-order Butterworth band stop with full fixed depth, set by
+    centre frequency and bandwidth in octaves, no Q to fiddle with,
   * a **bell** (peaking) that softens or lifts a band,
   * a **low shelf** / **high shelf** that turns bass or treble up or down without touching the middle,
   * a **low cut** / **high cut** that rolls off everything under / over the frequency (rumble, hiss).
 * **Precise controls**: frequency in 0.01 Hz steps, Q from 0.05 to 200, gain ±48 dB, order 1…4
-  (a filter can be stacked up to four times for depth).
+  (a filter can be stacked up to four times for depth).  A band stop is set by bandwidth instead:
+  0.25…1.5 octaves in the panel, 0.5 by default.
 * Everything is applied **while the music plays** — a change is audible in about a third of a second
   and never clicks, because filter coefficients are cross-faded, not swapped.
 * **Live response curve** you can drag: grab a handle and pull the notch across the spectrum.
@@ -40,8 +43,9 @@ Written in Rust. One binary, no Python, no ffmpeg, no Qt, no web runtime.
   reservoir ran dry) and *late* callbacks (the callback had to wait for the interface).  Neither the
   status line nor the plot ever takes the audio lock, and the decoder threads run below the audio
   thread's priority.
-* Goes down to 520 × 400: the filter panels give up their sliders, transport and status line split into
-  two rows, and `Ctrl+P` hides the playlist altogether
+* Goes down to 470 × 330: on a short screen all six filters share one row and give up their sliders,
+  transport and status line split into two rows, the curve takes exactly the height the panels do not
+  need, and `Ctrl+P` hides the playlist altogether
 * Remembers everything: the last filters, volume, window size and the chosen output device come back
   on the next start.
 * **Portable**: one 9 MB binary that only needs the system ALSA library.
@@ -53,8 +57,8 @@ Written in Rust. One binary, no Python, no ffmpeg, no Qt, no web runtime.
 Grab the newest [release](../../releases) and unpack it:
 
 ```bash
-tar xf notched-music-1.1.2-linux-x86_64.tar.gz
-cd notched-music-1.1.2-linux-x86_64
+tar xf notched-music-1.2.0-linux-x86_64.tar.gz
+cd notched-music-1.2.0-linux-x86_64
 ./notched-music
 ```
 
@@ -64,8 +68,8 @@ The same archive works on any x86-64 Linux with glibc ≥ 2.31 (Ubuntu 20.04+, D
 Two more shapes of the same build:
 
 ```bash
-sh notched-music-1.1.2-linux-x86_64.run   # self-extracting, installs to ~/.local/share/notchedmusic
-./notched-music-1.1.2-x86_64.AppImage     # one single file, run it anywhere
+sh notched-music-1.2.0-linux-x86_64.run   # self-extracting, installs to ~/.local/share/notchedmusic
+./notched-music-1.2.0-x86_64.AppImage     # one single file, run it anywhere
 ```
 
 `sh …run` rather than `./…run`: a file downloaded from the release page arrives without an executable
@@ -74,7 +78,7 @@ ship no `libfuse2` any more; on a machine that still refuses to mount it, unpack
 program from there:
 
 ```bash
-./notched-music-1.1.2-x86_64.AppImage --appimage-extract
+./notched-music-1.2.0-x86_64.AppImage --appimage-extract
 ./squashfs-root/AppRun
 ```
 
@@ -119,16 +123,32 @@ most tonally matched notches end up. If you already know your frequency, just ty
 
 ## Filters
 
-| | Notch | Bell | Low / high shelf | Low / high cut |
-|---|---|---|---|---|
-| removes | one tone | — | — | everything under / over f0 |
-| adds | — | one band, ±48 dB | one side of f0, ±48 dB | — |
-| `Q` | width (higher = narrower) | width | slope of the transition | width of the corner |
-| `order` | 1…4, each stage deepens the hole | multiplies the gain | steepens the roll-off | steepens the roll-off |
+| | Notch | Band stop (TMNMT) | Bell | Low / high shelf | Low / high cut |
+|---|---|---|---|---|---|
+| removes | one tone | a band, to silence | — | — | everything under / over f0 |
+| adds | — | — | one band, ±48 dB | one side of f0, ±48 dB | — |
+| `Q` | width (higher = narrower) | —, bandwidth instead | width | slope of the transition | width of the corner |
+| `order` | 1…4, each stage deepens the hole | fixed: two biquads | multiplies the gain | steepens the roll-off | steepens the roll-off |
 
 Six panels, six colours, all of them live while the music plays.  `B` bypasses the whole chain.
 
+The **band stop** is the one built for TMNMT (tinnitus retraining): a minimal-phase Butterworth band
+stop of the fourth order, two biquad stages in 64-bit float.  Its −3 dB points follow from the
+bandwidth in octaves, `flow = fc · 2^(−bw/2)` and `fhigh = fc · 2^(+bw/2)`, so "1000 Hz, 0.5 octaves"
+means 841…1189 Hz; the band inside those points is damped to silence (−132 dB measured), and outside
+them the response is back to 0 dB within a fraction of an octave.  There is no Q and no gain: two
+numbers and the bypass for a direct comparison.  The built-in preset `TMNMT band stop` starts with
+1000 Hz / 0.5 octaves.  Since the upper edge has to stay under Nyquist, the frequency field of such a
+band stops at `fc = limit / 2^(bw/2)` — an 8 kHz output cannot host a half-octave stop centred above
+about 3.3 kHz, and the panel will not let you ask for the impossible.
+
 ![Six filter panels — low cut, low shelf, bell, notch, high shelf, high cut — with the response curve and the probe tone row below them](docs/filter_und_probenton.png)
+
+![A band stop centred on 1 kHz, half an octave wide: silence between the two green −3 dB marks](docs/tmnmt_band_stop.png)
+
+The curve samples the exact centre frequency of every enabled filter (and both −3 dB points of a band
+stop), so what you see is the real depth of the hole and not the value at the nearest grid point: a
+−286 dB notch used to be drawn as a −30 dB dip because 1230 logarithmic steps happened to miss it.
 
 Measured on this build (`notched-music --report`):
 
@@ -141,19 +161,30 @@ Notch at 2000 Hz, Q 1 — depth and width by order
      4    < -300 dB       751 … 5177 Hz
 
 Six shapes at the rates a card can be set to — each at its own frequency
-    rate       f0      notch   cut at f0  shelf at f0   probe max
-    8000     1600     -299.7       -3.01         4.50        3800
-   16000     3200     -299.7       -3.01         4.50        7600
-   22050     4410     -299.7       -3.01         4.50       10474
-   44100     8000     -298.9       -3.01         4.50       20948
-   48000     8000     < -300       -3.01         4.50       22800
-   96000     8000     -285.7       -3.01         4.50       24000
-  192000     8000     -277.4       -3.01         4.50       24000
+    rate       f0      notch   cut at f0  shelf at f0  stop at fc   probe max
+    8000     1600     -299.7       -3.01         4.50       -51.5        3800
+   16000     3200     -299.7       -3.01         4.50       -51.5        7600
+   22050     4410     -299.7       -3.01         4.50       -51.5       10474
+   44100     8000     -298.9       -3.01         4.50       -55.3       20948
+   48000     8000     < -300       -3.01         4.50       -58.5       22800
+   96000     8000     -285.7       -3.01         4.50       -83.6       24000
+  192000     8000     -277.4       -3.01         4.50      -108.0       24000
+
+Band stop for TMNMT — centre 1000 Hz, bandwidth given in octaves
+ bw (oct)   −3 dB lo   −3 dB hi   at centre  ½ oct outside
+     0.25      917.0     1090.5      -144.2         -0.01
+     0.50      840.9     1189.2      -132.1         -0.05
+     1.00      707.1     1414.2      -119.8         -0.21
+     1.50      594.6     1681.8      -112.3         -0.39
 ```
 
 A notch at its own frequency is numerically a perfect zero (below −300 dB), a bell hits its gain to
 0.01 dB, a cut sits at exactly −3.01 dB on its own frequency and a shelf at exactly half of its gain —
-on an 8 kHz output as much as on 192 kHz.  The probe column is the highest test tone that rate allows
+on an 8 kHz output as much as on 192 kHz.  A band stop is −3.01 dB on both of its −3 dB points and
+silent between them; its "stop at fc" number shrinks with the sample rate because the bilinear
+transform squeezes everything above the centre together near Nyquist — at 48 kHz a stop centred on
+15 kHz is −31.9 dB deep, which is still inaudible, and the panel will not let you get that close.
+The probe column is the highest test tone that rate allows
 (95 % of Nyquist, capped at 24 kHz): a probe that aliased would send you notching the wrong frequency,
 which is exactly what an earlier version of this program did (its oscillator was 2π times too high). In a live recording through a PipeWire null sink, switching a 4 kHz/Q 2.8 notch on while a
 1 kHz reference tone kept playing moved the 4 kHz tone from −14.0 dBFS to −123.6 dBFS while the
@@ -165,7 +196,7 @@ reference stayed at −14.0 dBFS — the filter does exactly what it is told and
 |---|---|
 | Playlist (left) | rows, double-click to play, `Add…`, `Remove`, `Up`, `Down`; files can be dropped into the window from any file manager |
 | Curve (right) | frequency/dB plot; drag a handle sideways to move a filter, hold **Alt** while dragging to change its gain (bell filters) |
-| Filter panels | six of them: kind, frequency (with ÷2/×2), Q, order, gain; the panel border shows which filter is selected; a warning appears when the chain asks for more boost than the output can carry |
+| Filter panels | six of them: kind, frequency (with ÷2/×2 for whole octaves), Q or — for a band stop — bandwidth in octaves, order, gain; the panel border shows which filter is selected; a warning appears when the chain asks for more boost than the output can carry |
 | Probe | test tone: frequency, level, − octave / + octave, "Copy to filter" |
 | Status bar | playback state, sample rate, output device, buffer fill, period size, dropouts, late callbacks, level meter |
 
@@ -203,7 +234,7 @@ notched-music [options] [files or folders …]
   -d, --device ID        output device, see --list-devices ("default" = system default)
   -r, --rate HZ          output sample rate (8000…192000, default 48000)
       --buffer-ms MS     hardware audio period: 0 (automatic, 20 ms), 2…200 ms
-      --size WxH         window size to start with, e.g. 800x600 (smallest 520x400)
+      --size WxH         window size to start with, e.g. 800x600 (smallest 470x330)
       --no-sound         decode and filter without opening a sound device
       --list-devices     print the output devices this machine offers
       --list-presets     print the available presets
@@ -228,8 +259,8 @@ own music is, `XDG_CONFIG_HOME` moves the configuration folder.
 
 Nothing leaves your machine, no network access at runtime. Preset files are plain JSON and can be
 shared; older presets from earlier versions are read as they are — a file with three bands simply gets
-three disabled bands on top, and the six kind names are `notch`, `bell`, `lowshelf`, `highshelf`,
-`lowcut`, `highcut`.
+three disabled bands on top, and the seven kind names are `notch`, `bandstop`, `bell`, `lowshelf`,
+`highshelf`, `lowcut`, `highcut` (a band stop also carries `bw_oct`, older files default it to 0.5).
 
 ## Tests
 
@@ -237,15 +268,18 @@ three disabled bands on top, and the six kind names are `notch`, `bell`, `lowshe
 NM_TEST_MUSIK="/path/to/your/music" cargo test --offline
 ```
 
-43 tests cover the biquad maths for all six shapes at ten sample rates (8 kHz … 192 kHz), the filter
+49 tests cover the biquad maths for all seven shapes at ten sample rates (8 kHz … 192 kHz), the filter
 chain against a direct cascade, live filter switching (click-free, including a +12 dB shelf switched in
 while a tone plays), the six-band chain at maximum boost (finite, and never past the soft clipper), the
-probe tone's frequency and level at every rate, octave buttons and their Nyquist clamp, the ring buffer
-(a track change really throws away what was still buffered), the resampler (length and aliasing),
-preset files, decoding of real files (duration, seeking, chunk-wise reading, garbage files) and, if a
-sound device exists, three seconds of real output plus a deliberately busy 1.6 s window — UI work,
-filter changes and a lock held on purpose — with zero dropouts. `tests/test_contention.rs` is the part
-that keeps the dropout from coming back: it proves the status line reads its numbers from atomics
+band stop's −3 dB edges against the octave formula, its depth, its zero pair (`b0 == b2`, which is what
+makes it minimal phase) and the fact that its two stages are exactly two, the frequency ceiling that
+keeps a band stop buildable on any rate, a band stop preset written by a faster machine loading on a
+slower one, the probe tone's frequency and level at every rate, octave buttons and their Nyquist clamp,
+the ring buffer (a track change really throws away what was still buffered), the resampler (length and
+aliasing), preset files, decoding of real files (duration, seeking, chunk-wise reading, garbage files)
+and, if a sound device exists, three seconds of real output plus a deliberately busy 1.6 s window — UI
+work, filter changes and a lock held on purpose — with zero dropouts. `tests/test_contention.rs` is the
+part that keeps the dropout from coming back: it proves the status line reads its numbers from atomics
 instead of the audio mutex, that the boost warning is computed from the interface's own copy of the
 bands, and it drives a six-second window of exactly the work the interface does every frame while real
 music plays through the real device — asserting zero dropouts and zero waiting callbacks. Without a

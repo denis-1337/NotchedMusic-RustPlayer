@@ -29,7 +29,12 @@ const SEEK_SEC: f64 = 5.0;
 
 /// Smallest window the shell will accept.  The layout is built to survive this:
 /// sliders and hints step aside, the rows wrap, and the playlist can be hidden.
-pub const MIN_WINDOW: [f32; 2] = [520.0, 400.0];
+///
+/// The height is that small on purpose: a filter panel row is about 120 px, the
+/// transport bar 25 and the menu bar 24, so six panels plus a still readable
+/// curve fit into a 330 px window — which is what a small target screen offers
+/// once its taskbar is gone.
+pub const MIN_WINDOW: [f32; 2] = [470.0, 330.0];
 
 /// Whether the three filter panels have to give up their sliders and hints.
 ///
@@ -41,15 +46,35 @@ pub const FILTER_PANEL_MIN_PX: f32 = 185.0;
 /// row.
 pub const FILTER_COLUMNS: usize = 3;
 
-/// How many filter panels fit side by side; the rest wrap into more rows below.
-pub fn filters_per_row(available_width: f32, sliders_on: bool) -> usize {
+/// How much vertical room the whole filter area needs before two rows of panels
+/// are worth the scroll: two rows of panels plus the probe row plus a curve that
+/// can still be read.  Below this every filter goes into one row, which is what
+/// keeps the window short on a small screen.
+pub const TALL_ENOUGH_FOR_TWO_ROWS: f32 = 780.0;
+
+/// How many filter panels fit side by side, given both directions.
+///
+/// A short window cannot pay for two rows of panels: the curve would have to
+/// shrink until it is no longer readable.  Below [`TALL_ENOUGH_FOR_TWO_ROWS`]
+/// all six go into one row and become narrow, which is what a 1024 × 560 screen
+/// needs — the same panels a wide window shows as three in two rows.
+pub fn filter_columns(available_width: f32, available_height: f32, sliders_on: bool) -> usize {
     if filters_narrow(available_width, sliders_on) {
-        2
-    } else if available_width >= FILTER_COLUMNS as f32 * 410.0 {
+        return 2;
+    }
+    if available_height < TALL_ENOUGH_FOR_TWO_ROWS {
+        return crate::dsp::N_BANDS;
+    }
+    if available_width >= FILTER_COLUMNS as f32 * 410.0 {
         crate::dsp::N_BANDS
     } else {
         FILTER_COLUMNS
     }
+}
+
+/// Width-only view of the same rule, used by the tests.
+pub fn filters_per_row(available_width: f32, sliders_on: bool) -> usize {
+    filter_columns(available_width, f32::INFINITY, sliders_on)
 }
 
 /// True when the panels are too thin for their sliders, so the numeric fields
@@ -60,6 +85,28 @@ pub fn filters_narrow(available_width: f32, sliders_on: bool) -> bool {
         return true;
     }
     available_width / (FILTER_COLUMNS as f32) < FILTER_PANEL_MIN_PX
+}
+
+/// The two octave buttons of a filter, on whatever row has room for them.
+///
+/// They always move relative to the frequency the band has right now: the quick
+/// way to walk a rumble from 100 Hz down to 50 or a hum from 50 up to 400.
+fn octave_buttons(ui: &mut egui::Ui, band: &mut Band, cap: f64) {
+    for oct in [-1, 1] {
+        let next = crate::dsp::pump::octave(band.freq, oct, cap);
+        let text = if oct < 0 { "÷2" } else { "×2" };
+        if ui
+            .button(text)
+            .on_hover_text(format!(
+                "one octave {} → {} Hz",
+                if oct < 0 { "down" } else { "up" },
+                next.round()
+            ))
+            .clicked()
+        {
+            band.freq = next;
+        }
+    }
 }
 
 // --------------------------------------------------------------- settings ---
@@ -91,7 +138,7 @@ impl Default for Settings {
             rate: 48000,
             volume: 1.0,
             knee: 0.92,
-            window: [1200.0, 780.0],
+            window: [1024.0, 640.0],
             last_dir: default_music_dir(),
             preset: String::new(),
             show_playlist: true,
@@ -177,6 +224,9 @@ pub struct App {
     shot: Option<PathBuf>,
     shot_sent: bool,
     shot_done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    // Height the filter area asked for in the previous frame; the curve is
+    // sized from it.  Zero means "never measured".
+    filter_h: f32,
     frames: usize,
     /// Tags and lengths found by the background lookup, by file.
     meta: HashMap<PathBuf, Meta>,
@@ -282,6 +332,7 @@ impl App {
             // frame always computes.
             boost_sig: u64::MAX,
             shot,
+            filter_h: 0.0,
             shot_sent: false,
             shot_done: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             frames: 0,
@@ -923,7 +974,7 @@ playlist and curve to move it, and pull the window's edge to resize.",
                 // bottom then existed but nobody could reach them.
                 egui::ScrollArea::vertical()
                     .id_salt("device list")
-                    .max_height(160.0)
+                    .max_height(112.0)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         for d in &devices {
@@ -1249,7 +1300,7 @@ playlist and curve to move it, and pull the window's edge to resize.",
         self.boost
     }
 
-    fn band_panels(&mut self, ui: &mut Ui, width: f32) {
+    fn band_panels(&mut self, ui: &mut Ui, width: f32, height: f32) {
         let mut events: Vec<(usize, Band)> = Vec::new();
         let mut select: Option<usize> = None;
         let selected = self.selected;
@@ -1257,14 +1308,19 @@ playlist and curve to move it, and pull the window's edge to resize.",
         let bands: Vec<Band> = self.bands.to_vec();
         let alt = ui.input(|i| i.modifiers.alt);
         let fine = if alt { 0.01 } else { 1.0 };
-        let narrow = filters_narrow(width, self.settings.sliders);
+        // Six panels never fit side by side in a small window: the number of
+        // columns comes from the width *and* the height left for them, the rest
+        // wraps into rows below.
+        let per_row = filter_columns(width, height, self.settings.sliders);
+        // Narrow (no sliders, no hints) once a column gets thinner than the
+        // panels can show usefully — which is what six across a 1024 px window
+        // means.
+        let narrow = filters_narrow(width, self.settings.sliders)
+            || width / (per_row as f32) < FILTER_PANEL_MIN_PX;
         // A ComboBox measures itself against its longest entry
         // ("Bell (soften or boost a band)" = 190 px), which pushed the third
         // frame out of the window.
         let combo_w = if narrow { 72.0 } else { 100.0 };
-        // Six panels never fit side by side in a small window: the number of
-        // columns comes from the width, the rest wraps into rows below.
-        let per_row = filters_per_row(width, self.settings.sliders);
         let mut slots: Vec<usize> = (0..N_BANDS).collect();
         while !slots.is_empty() {
             let row: Vec<usize> = slots.drain(..per_row.min(slots.len())).collect();
@@ -1277,6 +1333,9 @@ playlist and curve to move it, and pull the window's edge to resize.",
                     // capped to the width it actually got.
                     column.set_max_width(column.available_width());
                     let mut band = bands[i];
+                    // A band stop has to keep its own upper edge inside the range,
+                    // so its ceiling is lower than the engine's.
+                    let cap = band.freq_ceiling(limit);
                     let before = band;
                     egui::Frame::group(column.style())
                         .fill(if i == selected {
@@ -1324,37 +1383,26 @@ playlist and curve to move it, and pull the window's edge to resize.",
 
                             ui.horizontal_wrapped(|ui| {
                                 ui.label("freq");
-                                ui.add(
-                                    egui::DragValue::new(&mut band.freq)
-                                        .speed(fine)
-                                        .suffix(" Hz")
-                                        .min_decimals(2)
-                                        .max_decimals(2)
-                                        .range(1.0..=limit),
-                                )
-                                .on_hover_text("drag, or type a value\nhold Alt for 0.01 Hz steps");
-                                // Whole octaves, always relative to the frequency
-                                // the band has right now: the quick way to walk a
-                                // rumble from 100 Hz to 50 or a hum from 50 up to 400.
-                                for oct in [-1, 1] {
-                                    let next = crate::dsp::pump::octave(band.freq, oct, limit);
-                                    let text = if oct < 0 { "÷2" } else { "×2" };
-                                    if ui
-                                        .button(text)
-                                        .on_hover_text(format!(
-                                            "one octave {} → {} Hz",
-                                            if oct < 0 { "down" } else { "up" },
-                                            next.round()
-                                        ))
-                                        .clicked()
-                                    {
-                                        band.freq = next;
-                                    }
+                                let mut field = egui::DragValue::new(&mut band.freq)
+                                    .speed(fine)
+                                    .range(1.0..=cap);
+                                if narrow {
+                                    // Six panels across a small screen: "Hz" and a
+                                    // second decimal cost a whole row, and a row is
+                                    // height the screen does not have.
+                                    field = field.min_decimals(1).max_decimals(1);
+                                } else {
+                                    field = field.suffix(" Hz").min_decimals(2).max_decimals(2);
+                                }
+                                ui.add(field)
+                                    .on_hover_text("drag, or type a value\nhold Alt for 0.01 Hz steps");
+                                if !narrow {
+                                    octave_buttons(ui, &mut band, cap);
                                 }
                             });
                             if !narrow {
                                 ui.add(
-                                    egui::Slider::new(&mut band.freq, 20.0..=limit)
+                                    egui::Slider::new(&mut band.freq, 20.0..=cap)
                                         .logarithmic(true)
                                         .show_value(false),
                                 );
@@ -1366,40 +1414,122 @@ playlist and curve to move it, and pull the window's edge to resize.",
                             } else {
                                 "width".to_string()
                             };
-                            ui.horizontal(|ui| {
-                                ui.label("Q");
-                                ui.add(
-                                    egui::DragValue::new(&mut band.q)
-                                        .speed(0.05)
-                                        .range(0.05..=200.0)
-                                        .min_decimals(2)
-                                        .max_decimals(3),
-                                );
-                                if !narrow {
-                                    ui.label(RichText::new(&width_hint).weak().size(11.0));
+                            if narrow {
+                                // Octaves and Q (or the width of a band stop) share
+                                // one row: as six panels across, every row is height
+                                // the small screen does not have.  Where even that
+                                // row does not fit, the octaves go below their own
+                                // line rather than orphaning the label.
+                                let shared = width / (per_row as f32) >= 160.0;
+                                if !shared {
+                                    ui.horizontal(|ui| octave_buttons(ui, &mut band, cap));
                                 }
-                            });
-                            if !narrow {
-                                ui.add(egui::Slider::new(&mut band.q, 0.05..=48.0));
+                                ui.horizontal_wrapped(|ui| {
+                                    if shared {
+                                        octave_buttons(ui, &mut band, cap);
+                                    }
+                                    if band.uses_bw() {
+                                        ui.add(
+                                            egui::DragValue::new(&mut band.bw_oct)
+                                                .speed(0.01)
+                                                .range(0.25..=1.5)
+                                                .min_decimals(2)
+                                                .max_decimals(3)
+                                                .suffix(" oct"),
+                                        )
+                                        .on_hover_text(
+                                            "width in octaves between the two −3 dB points\n0.5 is the TMNMT default",
+                                        );
+                                    } else {
+                                        ui.label("Q");
+                                        ui.add(
+                                            egui::DragValue::new(&mut band.q)
+                                                .speed(0.05)
+                                                .range(0.05..=200.0)
+                                                .min_decimals(2)
+                                                .max_decimals(3),
+                                        );
+                                    }
+                                });
+                            } else if band.uses_bw() {
+                                // The TMNMT band stop is centre frequency plus
+                                // bandwidth in octaves, and nothing else: the two
+                                // -3 dB points follow from those numbers, and the
+                                // two biquads are chosen by the design.
+                                let (lo, hi) =
+                                    crate::dsp::biquad::bandstop_edges(band.freq, band.bw_oct);
+                                ui.horizontal(|ui| {
+                                    ui.label("band");
+                                    ui.add(
+                                        egui::DragValue::new(&mut band.bw_oct)
+                                            .speed(0.01)
+                                            .range(0.25..=1.5)
+                                            .min_decimals(2)
+                                            .max_decimals(3)
+                                            .suffix(" oct"),
+                                    )
+                                    .on_hover_text(
+                                        "width in octaves between the two −3 dB points\n0.5 is the TMNMT default",
+                                    );
+                                    if !narrow {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "−3 dB at {} / {}",
+                                                fmt_hz(lo),
+                                                fmt_hz(hi)
+                                            ))
+                                            .weak()
+                                            .size(11.0),
+                                        );
+                                    }
+                                });
+                                if !narrow {
+                                    ui.add(
+                                        egui::Slider::new(&mut band.bw_oct, 0.25..=1.5)
+                                            .show_value(false),
+                                    );
+                                }
+                            } else {
+                                ui.horizontal(|ui| {
+                                    ui.label("Q");
+                                    ui.add(
+                                        egui::DragValue::new(&mut band.q)
+                                            .speed(0.05)
+                                            .range(0.05..=200.0)
+                                            .min_decimals(2)
+                                            .max_decimals(3),
+                                    );
+                                    if !narrow {
+                                        ui.label(RichText::new(&width_hint).weak().size(11.0));
+                                    }
+                                });
+                                if !narrow {
+                                    ui.add(egui::Slider::new(&mut band.q, 0.05..=48.0));
+                                }
                             }
 
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label("order");
-                                egui::ComboBox::from_id_salt(("order", i))
-                                    .width(combo_w)
-                                    .selected_text(format!("{}x", band.order))
-                                    .show_ui(ui, |ui| {
-                                        for o in 1..=MAX_ORDER {
-                                            ui.selectable_value(
-                                                &mut band.order,
-                                                o,
-                                                format!("{o}x"),
-                                            );
-                                        }
-                                    });
-                            });
+                            if !band.uses_bw() {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label("order");
+                                    egui::ComboBox::from_id_salt(("order", i))
+                                        .width(combo_w)
+                                        .selected_text(format!("{}x", band.order))
+                                        .show_ui(ui, |ui| {
+                                            for o in 1..=MAX_ORDER {
+                                                ui.selectable_value(
+                                                    &mut band.order,
+                                                    o,
+                                                    format!("{o}x"),
+                                                );
+                                            }
+                                        });
+                                });
+                            }
                             let hint = match band.kind {
                                 FilterKind::Notch => "notch: order sets the depth",
+                                FilterKind::BandStop => {
+                                    "band stop: full depth, two biquads, fixed 4th order"
+                                }
                                 FilterKind::Bell => "bell: gain sets the level, order the width",
                                 FilterKind::LowShelf => "shelf: gain tilts everything below",
                                 FilterKind::HighShelf => "shelf: gain tilts everything above",
@@ -1410,8 +1540,10 @@ playlist and curve to move it, and pull the window's edge to resize.",
                                 ui.label(RichText::new(hint).weak().size(11.0));
                             }
 
-                            let bell = band.kind.uses_gain();
-                            ui.add_enabled_ui(bell, |ui| {
+                            // A shape without a gain parameter does not get the
+                            // row at all.  A dead slider that cannot be moved is
+                            // height the window does not have on a small screen.
+                            if band.uses_gain() {
                                 if narrow {
                                     // A slider this thin cannot be set to a tenth of a
                                     // dB, so the number takes over.
@@ -1432,7 +1564,7 @@ playlist and curve to move it, and pull the window's edge to resize.",
                                             .show_value(false),
                                     );
                                 }
-                            });
+                            }
                         });
                     if band != before {
                         events.push((i, band));
@@ -1458,7 +1590,7 @@ playlist and curve to move it, and pull the window's edge to resize.",
         }
     }
 
-    fn probe_panel(&mut self, ui: &mut Ui, width: f32) {
+    fn probe_panel(&mut self, ui: &mut Ui, width: f32, room: f32) {
         let mut probe = self.player.probe();
         let before = probe;
         let mut copy_to_filter = false;
@@ -1566,13 +1698,18 @@ playlist and curve to move it, and pull the window's edge to resize.",
                 // A level of "silence" would make the tone inaudible.
                 probe.level_db = -18.0;
             }
-            ui.label(
-                RichText::new(
-                    "Turn it on and sweep: the tone gets loudest where your notch has to sit. Then copy it into a filter and raise the order until it disappears.  The tone is mixed in *after* the filters, so its level is exactly the dBFS you set, a notch can never swallow the tone you are measuring, and it keeps playing while the music is stopped.",
-                )
-                .weak()
-                .size(11.0),
-            );
+            // The explanation is three lines of text.  A short window spends that
+            // height better on the filters, and the same words are in the Help
+            // window.
+            if room >= 620.0 {
+                ui.label(
+                    RichText::new(
+                        "Turn it on and sweep: the tone gets loudest where your notch has to sit. Then copy it into a filter and raise the order until it disappears.  The tone is mixed in *after* the filters, so its level is exactly the dBFS you set, a notch can never swallow the tone you are measuring, and it keeps playing while the music is stopped.",
+                    )
+                    .weak()
+                    .size(11.0),
+                );
+            }
         });
         if probe != before {
             self.player.set_probe(probe);
@@ -1735,10 +1872,10 @@ playlist and curve to move it, and pull the window's edge to resize.",
                     ui.set_width(430.0);
                     ui.label(RichText::new(format!("Notched Music Player {}", VERSION)).heading());
                     ui.label(
-                        "Three tunable filters in series for notched music: notch filters to \
-                         remove a narrow band and bell filters to soften the rest — made for \
-                         tinnitus retraining, where the music is kept natural but one frequency \
-                         is taken out.",
+                        "Six tunable filters in series — notch, bell, shelf, cut, and a \
+                         fourth-order band stop for TMNMT — plus a probe tone that runs past all \
+                         of them: made for tinnitus retraining, where the music is kept natural \
+                         but one frequency is taken out.",
                     );
                     ui.separator();
                     ui.label(format!("backend: {}", Player::backend()));
@@ -1757,12 +1894,17 @@ playlist and curve to move it, and pull the window's edge to resize.",
             let mut open_dir: Option<PathBuf> = None;
             let mut all_here = false;
             let mut path_text_changed = false;
+            let screen = ctx.input(|i| i.viewport_rect());
+            // A dialog taller than the screen cannot be closed on a small display,
+            // and its listing needs a height of its own for the same reason.
+            let list_w = 540.0f32.min(screen.width() - 60.0);
+            let win_h = (screen.height() - 90.0).clamp(260.0, 520.0);
             Window::new("Add audio")
                 .open(&mut { true })
-                .default_size(vec2(560.0, 420.0))
+                .default_size(vec2(list_w + 24.0, win_h))
                 .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
                 .show(ctx, |ui| {
-                    ui.set_width(540.0);
+                    ui.set_width(list_w);
                     let mut text = browse.dir.display().to_string();
                     ui.horizontal(|ui| {
                         ui.label("folder");
@@ -1791,6 +1933,7 @@ playlist and curve to move it, and pull the window's edge to resize.",
                     ui.separator();
                     ScrollArea::vertical()
                         .id_salt("browse")
+                        .max_height((win_h - 150.0).max(90.0))
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             if let Ok(rd) = std::fs::read_dir(&dir) {
@@ -2165,8 +2308,23 @@ impl App {
             let bands = self.bands;
             let mut change: Option<(usize, f64, f64)> = None;
             let mut pick: Option<usize> = None;
-            let height = (ui.available_height() * 0.5).clamp(90.0, 460.0);
+            let room = ui.available_height();
             let width = (central_w - 8.0).max(200.0);
+            // The curve takes what the filters do not need instead of a fixed
+            // share: a taller window means a taller curve, and no empty band is
+            // left under the panels.  What the filter area needs is known from
+            // the frame before — measuring it first would mean drawing it first,
+            // and one frame of lag is not visible.
+            let share = if room < TALL_ENOUGH_FOR_TWO_ROWS + 60.0 {
+                0.40
+            } else {
+                0.5
+            };
+            let height = if self.filter_h > 0.0 {
+                (room - self.filter_h - 14.0).clamp(70.0, room * 0.78)
+            } else {
+                (room * share).clamp(70.0, 460.0)
+            };
             plot::show(
                 ui,
                 vec2(width, height),
@@ -2204,14 +2362,23 @@ impl App {
             // so a slider that stretches to the range it is given pushes the
             // frame — and with it the group background — past the right edge.
             let inner_w = central_w - 14.0;
+            let mut content_h = 0.0;
             ScrollArea::vertical()
                 .id_salt("filters")
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    self.band_panels(ui, inner_w);
+                    // Room of the whole area, not what is left under the
+                    // curve: the number of columns must not depend on how the
+                    // curve was sized, or the two feed back into each other and
+                    // the layout flips between frames.
+                    self.band_panels(ui, inner_w, room);
                     ui.separator();
-                    self.probe_panel(ui, inner_w);
+                    self.probe_panel(ui, inner_w, room);
+                    // What the content of this area is, not what it was given:
+                    // the next frame hands the rest of the window to the curve.
+                    content_h = ui.min_rect().height();
                 });
+            self.filter_h = content_h.max(90.0);
         });
         self.dialogs(&ctx);
     }

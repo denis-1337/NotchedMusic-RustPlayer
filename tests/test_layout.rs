@@ -11,15 +11,17 @@
 //! is exactly the failure these tests look for.
 
 use egui::{Context, RawInput, Rect, Vec2};
-use notchedmusic::gui::{App, MIN_WINDOW, Settings, filters_narrow, filters_per_row};
+use notchedmusic::gui::{
+    App, MIN_WINDOW, Settings, filter_columns, filters_narrow, filters_per_row,
+};
 use notchedmusic::player::Output;
 
 #[test]
 #[allow(clippy::assertions_on_constants)]
 fn minimum_window_size_is_stated() {
     assert!(
-        MIN_WINDOW == [520.0, 400.0],
-        "520 × 400 is written into README and docs/USAGE.md"
+        MIN_WINDOW == [470.0, 330.0],
+        "470 × 330 is written into README and docs/USAGE.md"
     );
 }
 
@@ -45,6 +47,32 @@ fn the_filter_row_switches_to_drag_values_when_narrow() {
     assert_eq!(filters_per_row(700.0, true), 3, "still three at 700 px");
     assert_eq!(filters_per_row(540.0, true), 2, "compact below that");
     assert_eq!(filters_per_row(1384.0, false), 2, "sliders off = compact");
+}
+
+#[test]
+fn a_short_window_gets_one_row_of_six_panels() {
+    // The target machine is small: two rows of panels would push the curve away.
+    assert_eq!(
+        filter_columns(1024.0, 400.0, true),
+        6,
+        "short window: all six in one row"
+    );
+    assert_eq!(
+        filter_columns(1024.0, 700.0, true),
+        6,
+        "700 px are not enough for two rows of panels and a readable curve"
+    );
+    assert_eq!(
+        filter_columns(1024.0, 900.0, true),
+        3,
+        "tall enough for two rows of three"
+    );
+    assert_eq!(
+        filter_columns(1384.0, 700.0, true),
+        6,
+        "and wide enough for one row of six"
+    );
+    assert_eq!(filter_columns(300.0, 300.0, true), 2, "too thin for that");
 }
 
 #[test]

@@ -63,9 +63,19 @@ jobs:
           xvfb-run -a -s "-screen 0 1400x900x24" \
             ./target/release/notched-music --no-sound --shot docs/oberflaeche.png /tmp
           test -s docs/oberflaeche.png
+          # The two detail pictures the README quotes: six panels with the curve
+          # and the probe row, and the band stop a TMNMT measurement starts from.
+          xvfb-run -a -s "-screen 0 1900x1200x24" \
+            ./target/release/notched-music --no-sound --size 1800x1128 \
+            --shot docs/filter_und_probenton.png
+          test -s docs/filter_und_probenton.png
+          xvfb-run -a -s "-screen 0 1280x900x24" \
+            ./target/release/notched-music --no-sound --size 1150x720 \
+            --preset "TMNMT band stop" --shot docs/tmnmt_band_stop.png
+          test -s docs/tmnmt_band_stop.png
           # The shell must survive being dragged small; both renders are kept as
           # an artifact so a human can look at them.
-          for s in 900x620 520x400; do
+          for s in 900x620 520x400 470x330; do
             xvfb-run -a -s "-screen 0 1400x900x24" \
               ./target/release/notched-music --no-sound --size $s --shot /tmp/shot-$s.png
             test -s /tmp/shot-$s.png
@@ -76,6 +86,8 @@ jobs:
           name: screenshots
           path: |
             docs/oberflaeche.png
+            docs/filter_und_probenton.png
+            docs/tmnmt_band_stop.png
             /tmp/shot-*.png
 
       - name: appimagetool

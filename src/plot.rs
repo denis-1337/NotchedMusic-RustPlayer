@@ -53,6 +53,17 @@ fn freq_at_step(s: usize, steps: usize, sample_rate: f64) -> f64 {
     F_MIN * (fhi / F_MIN).powf(t)
 }
 
+/// Which sample point is nearest to `freq`, or `None` outside the drawn range.
+fn step_of(freq: f64, steps: usize, sample_rate: f64) -> Option<usize> {
+    let fhi = f_max_for(sample_rate);
+    if !freq.is_finite() || freq < F_MIN || freq > fhi {
+        return None;
+    }
+    let t = (freq / F_MIN).ln() / (fhi / F_MIN).ln();
+    let i = (t * (steps.saturating_sub(1)).max(1) as f64).round();
+    Some(i.clamp(0.0, (steps.saturating_sub(1)) as f64) as usize)
+}
+
 /// The curves of the plot, kept between frames.
 ///
 /// Recomputing them is the most expensive thing this window does: up to 4000
@@ -110,6 +121,44 @@ impl Curves {
                 db
             })
             .collect();
+        self.anchor(bands, steps, sample_rate);
+    }
+
+    /// Put each band's own frequency (and for a band stop its two −3 dB points)
+    /// onto the nearest sample point.
+    ///
+    /// Without this the drawn depth of a notch depends on where the grid happens
+    /// to fall, and that looks like a fault in the filter: a Q 8 notch is more
+    /// than 200 dB deep at *any* centre frequency, but a 1230-point log grid
+    /// samples 4 kHz at 4007.8 Hz and only shows −30 dB there, while the same
+    /// notch at 440 Hz lands nearer its own sample and shows −46 dB.  One sample
+    /// moved by at most half a grid step — a fraction of a pixel — is what makes
+    /// the picture show the real bottom instead.
+    fn anchor(&mut self, bands: &[Band; N_BANDS], steps: usize, sample_rate: f64) {
+        for (bi, band) in bands.iter().enumerate() {
+            if !band.enabled {
+                continue;
+            }
+            let mut points = vec![band.freq];
+            if band.kind.uses_bandwidth() {
+                let (lo, hi) = biquad::bandstop_edges(band.freq, band.bw_oct);
+                points.push(lo);
+                points.push(hi);
+            }
+            for f in points {
+                let Some(i) = step_of(f, steps, sample_rate) else {
+                    continue;
+                };
+                self.per_band[bi][i] = biquad::cascade_response_db(&self.coefs[bi], f, sample_rate);
+                let mut db = 0.0;
+                for (other, c) in bands.iter().zip(self.coefs.iter()) {
+                    if other.enabled {
+                        db += biquad::cascade_response_db(c, f, sample_rate);
+                    }
+                }
+                self.combined[i] = db;
+            }
+        }
     }
 
     /// Total response at one frequency, for the read-out on hover.
