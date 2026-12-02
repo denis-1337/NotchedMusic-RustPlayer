@@ -4,6 +4,10 @@
 # Install Notched Music for the current user: a link in ~/.local/bin and a
 # menu entry.  Run from the unpacked release folder.
 #
+# Plain POSIX sh throughout: on Debian and Ubuntu /bin/sh is dash, and dash's
+# test builtin does not know `==`.  With that written here, --check quietly
+# installed instead of only reporting.
+#
 #   ./install.sh              install
 #   ./install.sh --uninstall  remove both again
 #   ./install.sh --check      say what would happen, change nothing
@@ -29,10 +33,10 @@ for arg in "$@"; do
     esac
 done
 
-if [ $uninstall == 1 ]; then
+if [ $uninstall = 1 ]; then
     for f in "$link" "$link2" "$menu" "$icon"; do
         if [ -L "$f" ] || [ -f "$f" ]; then
-            [ $check == 1 ] || rm -f "$f"
+            [ $check = 1 ] || rm -f "$f"
             echo "removed $f"
         fi
     done
@@ -51,7 +55,7 @@ echo "program : $("$bin" --version)"
 echo "binary  : $bin -> $link (also as $(basename "$link2"))"
 echo "menu    : $menu"
 echo "icon    : $icon"
-if [ $check == 1 ]; then
+if [ $check = 1 ]; then
     echo "(--check: nothing was changed)"
     exit 0
 fi

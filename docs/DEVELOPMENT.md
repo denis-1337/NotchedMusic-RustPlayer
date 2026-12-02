@@ -279,8 +279,12 @@ program arrives truncated and fails confusingly otherwise.  It re-`chmod`s the t
 unpacks, for the same reason.
 The folder also gets a generated `notchedmusic.desktop`, the SVG icon, `install.sh` (links
 `~/.local/bin/notched-music`, installs the menu entry with an absolute `Exec`, `--uninstall` reverses
-it) and `README-FIRST.txt`.  Stale `dist/notched-music-*` of an older version are deleted, otherwise
-the old build is the one that ends up on the next machine.
+it) and `README-FIRST.txt`.  `install.sh` is plain POSIX shell, so its tests compare with `=` and not
+`==`: on Debian and Ubuntu `/bin/sh` is dash, which does not know `==`, and with that written here
+`--check` installed instead of only reporting.  CI calls it as `sh install.sh --check` to keep that
+honest.  Stale `dist/notched-music-*` of an older version are deleted (everything carrying the current
+version number stays — the archives say `linux-x86_64`, the AppImage only `x86_64`), otherwise the old
+build is the one that ends up on the next machine.
 
 An AppDir is assembled when `mksquashfs` exists and an AppImage when `appimagetool` does — GitHub
 Actions installs both, a normal desktop usually does not have them.  Two traps live here:
@@ -295,6 +299,20 @@ Actions installs both, a normal desktop usually does not have them.  Two traps l
   `AppImage/appimagetool` and does **not** install `libfuse2`, so the build machine is in the same
   situation as the machine that reported the bug.  `--appimage-extract` and
   `APPIMAGE_EXTRACT_AND_RUN=1` are the fallbacks for a user whose machine cannot mount anything.
+* `.DirIcon` has to be a **PNG**: appimagetool rejects an SVG there ("SVG is hard to parse") and will
+  soon refuse to build at all, so `packaging/notchedmusic.png` is checked in next to the SVG.  It is
+  generated, not drawn by hand: `rsvg-convert -w 256 -h 256 packaging/notchedmusic.svg -o
+  packaging/notchedmusic.png`.
+* AppStream metadata is validated during the build, and the validator is fussy: the file must be
+  `usr/share/metainfo/<component-id>.appdata.xml`, the component id must be reverse-domain
+  (`io.github.denis_1337.notchedmusic.desktop`) and a desktop file with that same name has to exist in
+  `usr/share/applications`, otherwise appstreamcli reports `desktop-file-not-found` and appimagetool
+  stops.  Inside the AppDir the desktop entry therefore carries the rdns name while the tarball keeps
+  the plain `notchedmusic.desktop` that `install.sh` has always installed.
+* `appimagetool` downloads its runtime from GitHub, so a machine without network cannot build an
+  AppImage: `./build.sh --no-appimage` produces the tarball and the `.run` and says so.  A failing
+  `appimagetool` is an error and not a shrug — a silent skip is how a release page ended up with
+  nothing to test.
 
 The binary itself needs only `libasound` from the system, which is why one archive runs on any
 glibc-based x86-64 distribution.

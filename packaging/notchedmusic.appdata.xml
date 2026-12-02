@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<!-- AppStream metadata for the AppImage; build.sh fills in @VERSION@ and @DATE@. -->
+<component type="desktop-application">
+  <id>io.github.denis_1337.notchedmusic.desktop</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <developer id="io.github.denis_1337">
+    <name>denis-1337</name>
+  </developer>
+  <project_license>Apache-2.0</project_license>
+  <name>Notched Music</name>
+  <summary>Music player that cuts chosen frequencies out of the music</summary>
+  <description>
+    <p>Six live filters — notch, bell, shelf and cut — on top of a small music player, and a probe tone for finding the frequency you are after.  Made for tinnitus retraining: a notch can sit exactly on the tone you hear, wide enough to cover it and narrow enough to leave the rest of the music alone.</p>
+    <p>Everything runs offline.  The program needs the system ALSA library and nothing else, and it writes nothing outside your own configuration folder.</p>
+  </description>
+  <categories>
+    <category>AudioVideo</category>
+    <category>Audio</category>
+    <category>Player</category>
+  </categories>
+  <keywords>
+    <keyword>notch filter</keyword>
+    <keyword>equalizer</keyword>
+    <keyword>tinnitus</keyword>
+    <keyword>music player</keyword>
+  </keywords>
+  <launchable type="desktop-id">io.github.denis_1337.notchedmusic.desktop</launchable>
+  <url type="homepage">https://github.com/denis-1337/NotchedMusic-RustPlayer</url>
+  <url type="bugtracker">https://github.com/denis-1337/NotchedMusic-RustPlayer/issues</url>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="@VERSION@" date="@DATE@"/>
+  </releases>
+</component>

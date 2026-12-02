@@ -6,17 +6,22 @@
 #   ./build.sh              build and pack (needs network the first time)
 #   ./build.sh --offline    same, but only from the local crate cache
 #   ./build.sh --quick      only the binary, no archives
+#   ./build.sh --no-appimage  archives, but skip the AppImage (its runtime is
+#                             downloaded by appimagetool, so a machine without
+#                             network cannot build one)
 #
 set -euo pipefail
 cd "$(dirname "$0")"
 
 offline=""
 quick=0
+no_appimage=0
 for arg in "$@"; do
     case "$arg" in
         --offline) offline="--offline" ;;
         --quick) quick=1 ;;
-        *) echo "usage: $0 [--offline] [--quick]" >&2; exit 2 ;;
+        --no-appimage) no_appimage=1 ;;
+        *) echo "usage: $0 [--offline] [--quick] [--no-appimage]" >&2; exit 2 ;;
     esac
 done
 
@@ -52,7 +57,9 @@ for stale in dist/notched-music-* dist/NotchedMusic.AppDir; do
         continue
     fi
     case "$stale" in
-        *"${version}-linux-${arch}"*) continue ;;
+        # Any file of this version belongs here, in whichever shape: the
+        # archives say linux-x86_64, the AppImage only x86_64.
+        *"-${version}-"*) continue ;;
         dist/NotchedMusic.AppDir) continue ;;
     esac
     echo "==> removing stale $stale"
@@ -136,14 +143,32 @@ check_appimage() {
 # desktop machine — CI has them).
 appdir="dist/NotchedMusic.AppDir"
 appimage="dist/notched-music-${version}-x86_64.AppImage"
-if command -v mksquashfs >/dev/null 2>&1; then
+if [[ $no_appimage == 1 ]]; then
+    echo "==> AppImage skipped (--no-appimage)"
+elif command -v mksquashfs >/dev/null 2>&1; then
     echo "==> AppImage"
     rm -rf "$appdir"
     mkdir -p "$appdir/usr/bin"
     cp "$bin" "$appdir/usr/bin/notched-music"
     cp packaging/notchedmusic.svg "$appdir/notchedmusic.svg"
+    # .DirIcon has to be a PNG, not the SVG: appimagetool refuses an SVG there
+    # ("SVG is hard to parse") and will soon refuse to build at all.  The PNG is
+    # checked in next to the SVG; regenerate it with
+    #   rsvg-convert -w 256 -h 256 packaging/notchedmusic.svg -o packaging/notchedmusic.png
+    cp packaging/notchedmusic.png "$appdir/notchedmusic.png"
+    mkdir -p "$appdir/usr/share/metainfo" "$appdir/usr/share/applications"
+    sed -e "s|@VERSION@|$version|g" -e "s|@DATE@|$(date -u +%Y-%m-%d)|g" \
+        packaging/notchedmusic.appdata.xml \
+        > "$appdir/usr/share/metainfo/io.github.denis_1337.notchedmusic.appdata.xml"
+    # Inside the AppDir the desktop entry carries its reverse-domain name, which
+    # is what AppStream insists on for the component id; the tarball keeps the
+    # plain notchedmusic.desktop that install.sh has always installed.
     sed -e "s|@VERSION@|$version|g" packaging/notchedmusic.desktop.in \
-        | sed 's|^Exec=.*|Exec=notched-music %F|' > "$appdir/notchedmusic.desktop"
+        | sed 's|^Exec=.*|Exec=notched-music %F|' > "$appdir/io.github.denis_1337.notchedmusic.desktop"
+    # Same entry one level down: appstreamcli looks for the desktop file in
+    # usr/share/applications and calls the metadata invalid without it.
+    cp "$appdir/io.github.denis_1337.notchedmusic.desktop" \
+       "$appdir/usr/share/applications/io.github.denis_1337.notchedmusic.desktop"
     # AppRun is the entry point the runtime execs, so its first line has to be
     # a shebang.  An earlier version prepended a stray "2" here: every image
     # built with it died with "Exec format error" and nobody noticed, because
@@ -151,8 +176,14 @@ if command -v mksquashfs >/dev/null 2>&1; then
     cp packaging/AppRun.sh "$appdir/AppRun"
     chmod +x "$appdir/AppRun" "$appdir/usr/bin/notched-music"
     if command -v appimagetool >/dev/null 2>&1; then
-        ARCH=x86_64 appimagetool "$appdir" "$appimage" ||
-            echo "appimagetool failed (that is not fatal)" >&2
+        # Loud, not "not fatal": a release without an AppImage is fine as long
+        # as nobody claims to have built one, and CI uploads dist/*.AppImage as
+        # required.  Silence here is how a broken image reached a release page.
+        ARCH=x86_64 appimagetool "$appdir" "$appimage" || {
+            echo "appimagetool failed — no AppImage built" >&2
+            echo "it downloads its runtime from GitHub, so without network use --no-appimage" >&2
+            exit 1
+        }
     else
         echo "mksquashfs is there but appimagetool is not: AppDir left in $appdir"
     fi
