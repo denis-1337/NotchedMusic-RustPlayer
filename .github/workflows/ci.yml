@@ -31,7 +31,11 @@ jobs:
             libxkbcommon0 libxkbcommon-x11-0 libx11-xcb1 libxcb-render0 \
             libxcb-shape0 libxi6 libxcursor1 \
             libdbus-1-3 libfontconfig1 fonts-dejavu-core \
-            squashfs-tools libfuse2 xvfb
+            squashfs-tools xvfb
+          # libfuse2 is deliberately NOT installed: Arch and CachyOS ship only
+          # libfuse3, and an AppImage runtime that insists on libfuse2 fails
+          # there with "dlopen(): error loading libfuse.so.2".  Building on a
+          # machine without it is what catches that.
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -76,13 +80,18 @@ jobs:
 
       - name: appimagetool
         run: |
+          # The new AppImage/appimagetool (the AppImageKit one is archived and
+          # its runtime needs libfuse2).
           curl -fsSLo appimagetool \
-            https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x appimagetool
           echo "$PWD" >> $GITHUB_PATH
 
       - name: Pack
-        run: ./build.sh
+        # The global APPIMAGE_EXTRACT_AND_RUN is what lets the tool itself run
+        # without FUSE; cleared here so build.sh really starts the image it just
+        # built the way a user would.
+        run: APPIMAGE_EXTRACT_AND_RUN= ./build.sh
 
       - uses: actions/upload-artifact@v4
         with:
@@ -99,8 +108,23 @@ jobs:
           tar xf dist/*.tar.gz -C /tmp/unpack --strip-components=1
           /tmp/unpack/notched-music --version
           /tmp/unpack/notched-music --selftest
-          ./dist/*.run /tmp/selfrun >/dev/null
+          sh /tmp/unpack/install.sh --check
+          # `sh file.run` because a download has no executable bit.
+          sh ./dist/*.run /tmp/selfrun >/dev/null
           /tmp/selfrun/notched-music --version
+          /tmp/selfrun/notched-music --selftest
+
+      - name: Run the AppImage
+        # A broken AppRun or a runtime that wants a FUSE library the target
+        # lacks only shows up when somebody double-clicks the file, so the
+        # pipeline double-clicks it: engine, and the window through xvfb.
+        run: |
+          ./dist/*.AppImage --version
+          ./dist/*.AppImage --selftest
+          xvfb-run -a -s "-screen 0 1400x900x24" \
+            ./dist/*.AppImage --no-sound --shot /tmp/appimage.png
+          test -s /tmp/appimage.png
+          APPIMAGE_EXTRACT_AND_RUN=1 ./dist/*.AppImage --version
 
       - name: Summary
         run: |

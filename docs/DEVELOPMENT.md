@@ -271,11 +271,30 @@ integer number of periods, otherwise the measurement is dominated by spectral le
 ## Packaging
 
 `build.sh` produces `dist/notched-music-<version>-linux-<arch>/` and packs it twice: a `.tar.gz` and a
-`.run` that is the same tar.gz behind a nine-line shell header (`tail -n +<line> "$0" | tar xzf -`).
+`.run` that is the same tar.gz behind a shell header (`tail -n +<line> "$0" | tar xzf -`; the header
+counts its own lines, so the payload offset is baked in at build time).  It is meant to be run as
+`sh file.run`: downloads arrive without an executable bit, and a header that starts with `#!/bin/sh`
+then still works.  The header also checks `gzip -t` on its own payload, because a copy through a chat
+program arrives truncated and fails confusingly otherwise.  It re-`chmod`s the two scripts it
+unpacks, for the same reason.
 The folder also gets a generated `notchedmusic.desktop`, the SVG icon, `install.sh` (links
 `~/.local/bin/notched-music`, installs the menu entry with an absolute `Exec`, `--uninstall` reverses
-it) and `README-FIRST.txt`.  An AppDir is assembled when `mksquashfs` exists and an AppImage when
-`appimagetool` does — GitHub Actions installs both, a normal desktop usually does not have them.
+it) and `README-FIRST.txt`.  Stale `dist/notched-music-*` of an older version are deleted, otherwise
+the old build is the one that ends up on the next machine.
+
+An AppDir is assembled when `mksquashfs` exists and an AppImage when `appimagetool` does — GitHub
+Actions installs both, a normal desktop usually does not have them.  Two traps live here:
+
+* `AppRun` is what the runtime execs, so its first line has to be a shebang.  An earlier `build.sh`
+  prepended a stray `2` to it, so every image died with `Exec format error`; nothing noticed, because
+  nothing ran the image.  `build.sh` now runs what it built (`--version`, then with
+  `APPIMAGE_EXTRACT_AND_RUN=1`) and refuses to finish if neither starts.
+* The runtime is a separate binary inside the image, and the archived AppImageKit one needs
+  `libfuse2`, which Arch and CachyOS no longer ship — the image then stops with
+  `dlopen(): error loading libfuse.so.2`.  CI therefore uses the maintained
+  `AppImage/appimagetool` and does **not** install `libfuse2`, so the build machine is in the same
+  situation as the machine that reported the bug.  `--appimage-extract` and
+  `APPIMAGE_EXTRACT_AND_RUN=1` are the fallbacks for a user whose machine cannot mount anything.
 
 The binary itself needs only `libasound` from the system, which is why one archive runs on any
 glibc-based x86-64 distribution.
@@ -283,9 +302,13 @@ glibc-based x86-64 distribution.
 ## CI
 
 `.github/workflows/ci.yml`: stable Rust on `ubuntu-latest`, `apt` for `libasound2-dev` and the
-libraries egui needs at runtime, then `cargo clippy -- -D warnings`, `cargo test`,
-`cargo run --release -- --selftest`, `./build.sh`, and `dist/*` as an artifact.  There is no audio
-device in the runner, so the tests that want one step aside instead of failing.
+libraries egui needs at runtime (deliberately **no** `libfuse2`), then `cargo clippy -- -D warnings`,
+`cargo test`, `cargo run --release -- --selftest`, `cargo run --release -- --report`, `./build.sh`,
+and `dist/*` as an artifact.  Afterwards the pipeline runs every artifact the way a user would: the
+unpacked binary with `--selftest`, `install.sh --check`, `sh dist/*.run` into a scratch directory, and
+the AppImage with `--version`, `--selftest` and a screenshot under xvfb.  A tag push runs the same
+pipeline, which is what produces the release files.  There is no audio device in the runner, so the
+tests that want one step aside instead of failing.
 
 ## Where this implementation comes from
 

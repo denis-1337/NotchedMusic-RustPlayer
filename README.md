@@ -51,8 +51,8 @@ Written in Rust. One binary, no Python, no ffmpeg, no Qt, no web runtime.
 Grab the newest [release](../../releases) and unpack it:
 
 ```bash
-tar xf notched-music-1.1.0-linux-x86_64.tar.gz
-cd notched-music-1.1.0-linux-x86_64
+tar xf notched-music-1.1.1-linux-x86_64.tar.gz
+cd notched-music-1.1.1-linux-x86_64
 ./notched-music
 ```
 
@@ -62,8 +62,18 @@ The same archive works on any x86-64 Linux with glibc ≥ 2.31 (Ubuntu 20.04+, D
 Two more shapes of the same build:
 
 ```bash
-./notched-music-1.1.0-linux-x86_64.run   # self-extracting, installs to ~/.local/share/notchedmusic
-notched-music-1.1.0-x86_64.AppImage       # one single file, run it anywhere (FUSE or --appimage-extract)
+sh notched-music-1.1.1-linux-x86_64.run   # self-extracting, installs to ~/.local/share/notchedmusic
+./notched-music-1.1.1-x86_64.AppImage     # one single file, run it anywhere
+```
+
+`sh …run` rather than `./…run`: a file downloaded from the release page arrives without an executable
+bit, and `chmod +x` is an extra step nobody remembers.  The AppImage starts on Arch and CachyOS, which
+ship no `libfuse2` any more; on a machine that still refuses to mount it, unpack it and run the
+program from there:
+
+```bash
+./notched-music-1.1.1-x86_64.AppImage --appimage-extract
+./squashfs-root/AppRun
 ```
 
 If you like an application-menu entry:
