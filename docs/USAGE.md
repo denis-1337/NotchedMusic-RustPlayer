@@ -149,16 +149,19 @@ If you already know your frequency from an audiogram or an app, skip straight to
 
 ## Audio
 
-`Audio` in the menu bar lists the output devices the system reports, with the current one marked `*`;
-pick another one and playback continues through it immediately.  Under `Sample rate` you can force
-44100/48000/88200/96000 Hz — useful when a device behaves strangely at one rate.  The backend in use
-(ALSA, PulseAudio or PipeWire through the ALSA plugin) is shown there too, and `refresh devices`
-re-reads the list after you plugged something in.
+`Audio` in the menu bar holds everything about the output: the device list (current one marked `*`;
+pick another and playback continues through it immediately), `Sample rate` with 44100/48000/88200/
+96000 Hz, `Audio buffer`, and the backend in use (ALSA, PulseAudio or PipeWire through the ALSA
+plugin).  `refresh devices` re-reads the list after you plugged something in.  The device list has its
+own scroll area, so the settings below it stay reachable even on a machine that names ten devices —
+earlier versions pushed them off the bottom of the menu, where no menu can scroll.
 
 ### Audio buffer
 
 `Audio ▸ Audio buffer` sets how much audio the sound card asks for in one callback (the hardware
-period): *automatic* (20 ms), 5, 10, 20, 40 or 80 ms, also as `--buffer-ms 40` on the command line.
+period): *automatic* (20 ms), 5, 10, 20, 40, 80 or 160 ms, also as `--buffer-ms 40` on the command
+line.  The menu shows what the card then actually asks for, in frames, and it tells you in orange when
+callbacks have already had to wait.
 Bigger means a busy machine, a file browser full of folders or another program stealing the CPU
 usually goes unnoticed; smaller means the knobs react a few milliseconds sooner.  The program used to
 ask the driver for its smallest period — often 2 ms, which means 750 callbacks a second and a good
@@ -170,9 +173,10 @@ one plays.  Those are the two reasons a track change and a click in the playlist
 
 The status line tells you what is happening there: `buffer` is how much decoded audio is waiting,
 `period` the size you chose, `N dropouts` how often the reservoir ran dry during playback, and
-`N late` how often a callback found the filters busy and handed out silence instead of waiting.
-If `dropouts` grows while you listen, pick a bigger period; if only `late` grows, the machine is
-loaded but the buffer is doing its job.
+`N late` how often a callback arrived while the interface was holding the filters and had to wait for
+it.  A few are normal.  If `dropouts` grows while you listen, pick a bigger period; if `late` grows
+together with audible stutters, the machine is too busy for that period — 40 or 80 ms usually settles
+it, and the menu says so when it happens.
 
 `--no-sound` (or `NM_NO_SOUND=1`) runs the whole program without touching a sound device — handy over
 SSH or for testing filters visually.
@@ -191,7 +195,7 @@ start · `1`…`6` select filter · `[` / `]` probe one octave down/up · `Up`/`
 | Symptom | What to do |
 |---|---|
 | No sound, status bar shows an error | The chosen device disappeared or is busy.  Pick another one in `Audio`, then `refresh devices`. |
-| Sound stutters | Something else owns the device at a high priority, or the machine is loaded.  Pick a bigger **Audio buffer** (40 or 80 ms) and try 48000 Hz in the `Audio` menu.  The status line separates the two failure modes: `dropouts` means the decoded reservoir ran dry (bigger buffer, fewer folders in one go), `late` means a callback could not get its turn (bigger period). |
+| Sound stutters | Something else owns the device at a high priority, or the machine is loaded.  Pick a bigger **Audio buffer** (40, 80 or 160 ms) and try 48000 Hz in the `Audio` menu.  The status line separates the two failure modes: `dropouts` means the decoded reservoir ran dry (bigger buffer, fewer folders in one go), `late` means a callback could not get its turn (bigger period). |
 | It crackles or pops now and then | Usually too much total boost: the filter area warns above +6 dB, and the soft clipper folds everything above 0 dBFS.  Take a shelf back, or press `B` and compare.  If it is not the level, look at `late` in the status line and raise the period. |
 | A track change sounds like a short gap | The next track is prefetched, so this should not happen with local files.  It can on a slow network share; the prefetch simply does not finish in time. |
 | A track will not play | `--list-presets`/the error message in the status bar tells you what the decoder said.  Unusual containers (some `.m4a` with DRMs) cannot be read; everything you bought as plain MP3/AAC/FLAC works. |

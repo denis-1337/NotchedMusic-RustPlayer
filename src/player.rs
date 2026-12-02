@@ -23,19 +23,31 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::audio::device::{AudioCore, OFFERED_RATES, Sink, list_devices};
+use crate::audio::device::{AudioCore, Counters, OFFERED_RATES, Sink, list_devices};
 use crate::audio::ring::{Reader, Writer, ring};
 use crate::decode::{self, Decoded};
 use crate::dsp::Meter;
 use crate::dsp::pump::ProbeSettings;
 use crate::presets::Preset;
+
+/// Ask the scheduler to keep the decoding threads behind the sound card.
+///
+/// A whole-file decode on a spinning disk or a network share is bursty and
+/// allocation heavy, and the default nice level puts it next to the audio
+/// callback.  Ten steps down costs the decoder nothing measurable and gives
+/// the callback room to breathe.
+fn background_priority() {
+    unsafe {
+        libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+    }
+}
 
 /// How much audio the ring should hold: long enough that a scheduler hiccup
 /// stays inaudible, short enough that a knob move is heard immediately.  The
@@ -222,8 +234,9 @@ struct Feeder {
     pending: Option<(usize, Arc<Decoded>)>,
     /// Handle of the helper thread that is decoding right now.
     prefetch: Option<(usize, Receiver<Arc<Decoded>>)>,
-    /// Counts callbacks that had to emit silence because the core was locked.
-    blocked: Arc<AtomicU64>,
+    /// Counter handles that live outside the audio mutex: reading them must
+    /// never be one more reason for the callback to find the core busy.
+    counters: Counters,
     /// Read cursor inside `decoded`, in frames at the device rate.
     at: usize,
     /// Frames handed to the ring in total (for the position read-out).
@@ -239,6 +252,7 @@ struct Feeder {
 
 impl Feeder {
     fn run(mut self) {
+        background_priority();
         while !self.stop {
             self.drain_commands();
             if self.playing {
@@ -437,6 +451,7 @@ impl Feeder {
         let spawned = std::thread::Builder::new()
             .name("nm-prefetch".into())
             .spawn(move || {
+                background_priority();
                 if let Ok(d) = decode::decode(&path, rate) {
                     let _ = tx.send(Arc::new(d));
                 }
@@ -587,13 +602,17 @@ impl Feeder {
             .map(|d| d.frames as f64 / self.rate.max(1.0))
             .unwrap_or(0.0);
         st.fill_frames = self.capacity - self.writer.free();
-        if let Ok(core) = self.core.lock() {
-            st.underruns = core.underruns.load(std::sync::atomic::Ordering::Relaxed);
-            st.missing_frames = core
-                .missing_frames
-                .load(std::sync::atomic::Ordering::Relaxed);
-        }
-        st.blocked = self.blocked.load(Ordering::Relaxed);
+        // Everything the status line needs comes from atomics now.  The old
+        // version locked the audio core a hundred times a minute to copy two
+        // counters, and every one of those was a chance for the callback to be
+        // told "someone else is in there" — which is a dropout, not a statistic.
+        st.underruns = self.counters.underruns.load(Ordering::Relaxed);
+        st.missing_frames = self.counters.missing_frames.load(Ordering::Relaxed);
+        st.blocked = self.counters.blocked.load(Ordering::Relaxed);
+        st.level = Meter {
+            peak: f64::from_bits(self.counters.peak_bits.load(Ordering::Relaxed)),
+            rms: f64::from_bits(self.counters.rms_bits.load(Ordering::Relaxed)),
+        };
     }
 }
 
@@ -652,6 +671,10 @@ pub struct Player {
     volume: f64,
     knee: f64,
     probe: ProbeSettings,
+    /// Highest probe frequency the open output can render without aliasing.
+    /// Cached: the probe panel asks once per frame, and the audio mutex is not
+    /// a door to walk through sixty times a second.
+    probe_limit: f64,
     last_error: String,
 }
 
@@ -668,6 +691,7 @@ impl Player {
     }
 
     pub fn with_output(output: Output) -> Player {
+        let probe_limit = crate::dsp::pump::probe_limit(output.rate as f64);
         let mut p = Player {
             sink: None,
             core: dummy_core(),
@@ -682,6 +706,7 @@ impl Player {
             volume: 1.0,
             knee: 0.92,
             probe: ProbeSettings::default(),
+            probe_limit,
             last_error: String::new(),
         };
         p.rebuild_sink();
@@ -716,13 +741,17 @@ impl Player {
             core.set_probe(probe);
             core
         };
-        let (sink, writer, core, rate, channels, device_name, blocked, buffer_ms) =
+        let (sink, writer, core, rate, channels, device_name, counters, buffer_ms) =
             if self.output.silent {
                 let rate = self.output.rate as f64;
                 let channels = 2usize;
                 let cap = (rate * DEFAULT_TARGET_FILL_SEC * 4.0).max(4096.0) as usize;
                 let (writer, reader) = ring(cap, channels);
                 let core = Arc::new(Mutex::new(build(channels, rate, reader)));
+                let counters = core
+                    .lock()
+                    .map(|c| c.counters())
+                    .unwrap_or_else(|_| Counters::default());
                 (
                     None,
                     writer,
@@ -730,7 +759,7 @@ impl Player {
                     rate,
                     channels,
                     "silent (no sound card)".to_string(),
-                    Arc::new(AtomicU64::new(0)),
+                    counters,
                     0.0,
                 )
             } else {
@@ -745,10 +774,17 @@ impl Player {
                         let name = sink.device_name.clone();
                         let rate = sink.sample_rate;
                         let channels = sink.channels;
-                        let blocked = Arc::clone(&sink.blocked);
+                        let counters = sink.counters.clone();
                         let buffer_ms = sink.buffer_frames as f64 * 1000.0 / rate.max(1.0);
                         (
-                            Some(sink), writer, core, rate, channels, name, blocked, buffer_ms,
+                            Some(sink),
+                            writer,
+                            core,
+                            rate,
+                            channels,
+                            name,
+                            counters,
+                            buffer_ms,
                         )
                     }
                     Err(e) => {
@@ -771,6 +807,7 @@ impl Player {
             .map(|c| c.engine.bands())
             .unwrap_or_else(|_| self.bands());
         let limit = crate::dsp::pump::probe_limit(rate);
+        self.probe_limit = limit;
         self.probe = self.probe.clamped_to(limit);
         {
             let mut s = self.shared.lock().unwrap();
@@ -799,7 +836,7 @@ impl Player {
             decoded: None,
             pending: None,
             prefetch: None,
-            blocked,
+            counters,
             at: 0,
             written: 0,
             capacity,
@@ -1129,10 +1166,10 @@ impl Player {
     }
 
     /// Highest probe frequency the current output can render without aliasing.
+    /// Read from a plain field: the same number the pump uses, but the probe
+    /// panel may ask for it every frame without crowding the audio thread.
     pub fn probe_limit(&self) -> f64 {
-        self.with_core(|c| c.pump.probe_limit()).unwrap_or_else(|| {
-            crate::dsp::pump::probe_limit(self.output.rate as f64)
-        })
+        self.probe_limit
     }
 
     /// Move the probe by whole octaves relative to the frequency it has now —
@@ -1154,9 +1191,7 @@ impl Player {
     /// Apply a whole preset (bands, volume, knee, probe).
     pub fn apply_preset(&mut self, preset: &Preset) -> Result<(), crate::dsp::EqError> {
         let bands = preset.band_array();
-        let limit = self
-            .with_core(|c| c.engine.freq_limit())
-            .unwrap_or(22050.0);
+        let limit = self.with_core(|c| c.engine.freq_limit()).unwrap_or(22050.0);
         for (i, b) in bands.iter().enumerate() {
             // A preset written at 48 kHz may contain frequencies an 8 kHz output
             // cannot represent; move them to the limit instead of failing.

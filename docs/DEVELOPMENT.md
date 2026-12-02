@@ -2,7 +2,7 @@
 
 [← back to the README](../README.md) · [operating manual](USAGE.md)
 
-About 9800 lines of Rust (`src/` 8300, `tests/` 1490) plus the shell packaging.  No `unsafe` outside
+About 10 500 lines of Rust (`src/` 8700, `tests/` 1780) plus the shell packaging.  No `unsafe` outside
 `src/audio/ring.rs` (one block) and the `set_var` in a test.
 
 ## Layout
@@ -10,19 +10,19 @@ About 9800 lines of Rust (`src/` 8300, `tests/` 1490) plus the shell packaging. 
 | File | Lines | Contents |
 |---|---|---|
 | `src/lib.rs` | 31 | module list, `VERSION`, `PROJECT_URL` |
-| `src/main.rs` | 845 | argument parsing, `--selftest` (13 checks), `--report`, starts the GUI |
+| `src/main.rs` | 875 | argument parsing, `--selftest` (13 checks), `--report`, starts the GUI |
 | `src/dsp/biquad.rs` | 500 | six RBJ designs (notch, bell, two shelves, two cuts), coefficient maths, response, −3 dB crossings |
 | `src/dsp/chain.rs` | 320 | 24 biquads in series, cross-faded coefficient swaps, metering |
-| `src/dsp/pump.rs` | 371 | volume ramp, probe tone (with octave glide), soft clip, meter peak |
+| `src/dsp/pump.rs` | 382 | volume ramp, probe tone (with octave glide), soft clip, peak + rms meter |
 | `src/dsp/resample.rs` | 260 | polyphase resampler (windowed-sinc, Kaiser) |
-| `src/dsp/mod.rs` | 394 | `Band`, `EqEngine` (6 bands × 4 sections), validation, `peak_boost_db()` |
-| `src/audio/ring.rs` | 198 | lock-free SPSC float ring (the only `unsafe`) |
-| `src/audio/device.rs` | 611 | cpal setup, device list, hardware period sizing, the audio callback (`AudioCore::render`) |
+| `src/dsp/mod.rs` | 424 | `Band`, `EqEngine` (6 bands × 4 sections), validation, `peak_boost_db()`, `band_signature()` |
+| `src/audio/ring.rs` | 223 | lock-free SPSC float ring (the only `unsafe`), plus a read-only watcher cursor for the status line |
+| `src/audio/device.rs` | 676 | cpal setup, device list, hardware period sizing, the audio callback (`AudioCore::render`) |
 | `src/decode/mod.rs` | 491 | symphonia wrapper: `Decoder`, `peek`, `decode`, `expand_paths` |
-| `src/player.rs` | 1372 | playlist, feeder thread, next-track prefetch, transport, presets-in-memory, status |
+| `src/player.rs` | 1407 | playlist, feeder thread, next-track prefetch, transport, presets-in-memory, status |
 | `src/presets.rs` | 368 | preset JSON, user/built-in directories, "Last Settings" |
-| `src/plot.rs` | 356 | the response curve widget (its own module, it is the biggest widget) |
-| `src/gui.rs` | 2191 | egui window: menus, transport, playlist, filter panels, probe, dialogs, settings |
+| `src/plot.rs` | 426 | the response curve widget (its own module, it is the biggest widget) |
+| `src/gui.rs` | 2285 | egui window: menus, transport, playlist, filter panels, probe, dialogs, settings |
 
 ## Signal path
 
@@ -52,12 +52,26 @@ Three kinds of threads:
   read — that wait used to empty the ring, which is an audible gap the dropout counter never saw.
   The result is thrown away if the output rate changed in the meantime.
 * **Audio callback** (`AudioCore::render` in `src/audio/device.rs`).  Drains the ring, runs pump and
-  chain, updates meter/underrun counters.  It wants the same `Mutex<AudioCore>` the UI uses, but it
-  only ever *tries* it: when the UI is holding it, the callback hands out silence and increments
-  `Sink::blocked` instead of waiting.  Blocking inside a cpal callback means the sound server resends
-  the previous period, which is exactly the "something cracks once in a while" complaint.  No
-  allocation, no logging, no syscalls in the callback — `Chain::process` keeps its scratch arrays in
-  the struct for that reason.
+  chain, publishes meter and dropout counters.  It wants the same `Mutex<AudioCore>` the UI uses and
+  *tries* first; if that fails it waits for the lock and counts itself in `counters.blocked`.  It used
+  to hand out silence instead, and on ALSA that silence is what a "one short click now and then" is
+  made of — an untouched buffer would even replay the previous period.  Waiting is only cheap because
+  nobody holds the lock for long any more: see the counter rules below.  No allocation, no logging, no
+  syscalls in the callback — `Chain::process` keeps its scratch arrays in the struct for that reason.
+
+Two rules keep that callback out of trouble:
+
+* **Nothing in the interface takes the audio lock to draw a frame.** Everything the status line, the
+  level bar and the boost warning need per frame lives outside the mutex: `Counters` (underruns,
+  missing frames, delivered, blocked, and the pump's peak/rms as bit patterns — all
+  `Arc<AtomicU64>`, published by `render()` itself), a second read-only cursor on the ring
+  (`Reader::watcher().buffered()`, never `read()`), and the interface's own copy of the bands
+  (`dsp::chain_peak_boost_db`, `Player::probe_limit` as a plain field).  `tests/test_contention.rs`
+  fails the moment a status read waits for the mutex.
+* **Decoding is not allowed to outrank audio.** `Feeder::run()` and the `nm-prefetch` thread call
+  `setpriority(PRIO_PROCESS, 0, 10)`: a whole-file decode from a spinning disk or a network share is
+  bursty and allocates hundreds of megabytes, and at the default priority it sits right next to the
+  audio thread.
 
 In `--no-sound` mode there is no cpal stream at all; a thread `nm-drain` pulls
 the ring with the same code path at wall-clock speed, so the silent mode exercises the real engine.
@@ -172,6 +186,12 @@ Things that are not obvious:
   ignored.  `filters_per_row()`/`filters_narrow()` decide the column count (6 above 3·410 px, else 3,
   2 in the compact mode), each column is capped with
   `column.set_max_width(column.available_width())`, and the scroll area is handed `central_w - 14.0`.
+* Painting the response plot is the most expensive thing this window does: up to 4000 points per
+  curve, six curves plus their sum, each point a biquad cascade on the unit circle.  `plot::Curves`
+  caches the dB values and only maps them to pixels again; its key is
+  `dsp::band_signature(bands, sample_rate)` mixed with the *point count*, not the pixel width,
+  because `freq_at_step()` is width-independent.  Six hot bands at 1400 × 900 measured 0.692 ms per
+  painted frame before the cache and 0.220 ms after, and no frame allocates a curve any more.
 * Because of all that, a container's plain **background** rectangle can still hang a few pixels past
   the window edge while everything inside it is fine: the background is painted over the container's
   full extent and egui clips it at the window, so nothing is lost.  `tests/test_layout.rs` therefore
@@ -187,9 +207,11 @@ and `with_sample_rate` (`choose_config` in `src/audio/device.rs` scores F32 and 
 gave the driver's minimum, 64–96 frames (~2 ms), i.e. 500–750 callbacks per second and a good chance
 that one of them loses a scheduling fight.  `buffer_for(cfg.buffer_size(), rate, buffer_ms)` now asks
 for `buffer_ms` (default 20 ms = 960 frames at 48 kHz) clamped into the device's range, reachable from
-the `Audio` menu and `--buffer-ms` (0/5/10/20/40/80 ms).  Measured with the busy-window test, which
-holds the core lock for 3 ms every 70 ms on purpose: 1 ms period → 35 refused callbacks, 5 ms → 16,
-20 ms → 3, and no dropouts in any of the three runs.  Device ids
+the `Audio` menu and `--buffer-ms` (0/5/10/20/40/80/160 ms).  Measured with the busy-window test,
+which holds the core lock for 3 ms every 70 ms on purpose: 1 ms period → 35 callbacks refused to wait,
+5 ms → 16, 20 ms → 3, and no dropouts in any of the three runs.  With the interface off the lock (see
+`test_contention.rs`) the same test at 2 ms, 20 ms and with files from a network share reports
+0 dropouts and 0 waiting callbacks.  Device ids
 (`alsa:pulse`, `alsa:hw:0,0`, …) are `Display` only — there is no `FromStr` — so the device picker
 matches by full id, by the part after the last `:`, or by a substring of the display name.
 Enumerating devices makes ALSA/JACK/OSS print their complaints to stderr; `QuietStderr` (fd 2 pointed
@@ -225,7 +247,7 @@ NM_TEST_MUSIK=/path/to/music cargo test         # decode tests against real file
 NM_TEST_MUSIK=/path/to/music cargo test --release
 ```
 
-39 tests: `tests/test_dsp.rs` (biquad against analytic values for **all six shapes at ten sample
+43 tests: `tests/test_dsp.rs` (biquad against analytic values for **all six shapes at ten sample
 rates**, chain == direct cascade, live switching stays click-free, switching a +12 dB low shelf never
 steps more than 0.09 per frame, the six-band chain at maximum boost stays finite and inside the
 clipper, the probe tone plays the frequency it claims at every rate, octave buttons clamp below
@@ -236,7 +258,10 @@ buffer really is 2 s with 0.5 s kept in reserve),
 settings file), `tests/test_decode.rs` (header peek, full decode length, "audio actually moves",
 chunk-wise reading, seeking, unsupported files, error messages — skipped when no music is configured),
 `tests/test_player.rs` (factory preset is live, filters survive an output change, bad bands are
-reported without a sound device), `tests/test_output.rs` (three seconds through the real device with
+reported without a sound device), `tests/test_contention.rs` (the status line may never wait for the
+audio mutex, the level numbers come out of the callback, the boost warning is computed from the
+interface's band mirror, and six seconds of interface work while real music plays leaves zero dropouts
+and zero waiting callbacks), `tests/test_output.rs` (three seconds through the real device with
 zero dropouts, plus the busy-window test described above; both skip on machines without a device).
 
 `--selftest` runs the same checks as 13 numbered steps without a test harness, and is what CI runs

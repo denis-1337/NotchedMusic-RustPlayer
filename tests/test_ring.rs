@@ -4,8 +4,8 @@
 
 use notchedmusic::audio::device::AudioCore;
 use notchedmusic::audio::ring::ring;
-use notchedmusic::dsp::pump::Pump;
 use notchedmusic::dsp::EqEngine;
+use notchedmusic::dsp::pump::Pump;
 use std::sync::atomic::Ordering;
 
 #[test]
@@ -41,26 +41,24 @@ fn only_a_starved_stream_counts_as_a_dropout() {
     // stream, and the probe tone has to survive both cases.
     let rate = 48_000.0f64;
     let (mut w, reader) = ring(2048, 2);
-    let mut core = AudioCore::new(
-        EqEngine::new(rate, 2),
-        Pump::new(rate),
-        reader,
-        2,
-        rate,
-    );
+    let mut core = AudioCore::new(EqEngine::new(rate, 2), Pump::new(rate), reader, 2, rate);
     core.set_active(true);
     let mut out = vec![0.0f32; 256 * 2];
     for _ in 0..8 {
         core.render(&mut out, 256);
     }
-    assert_eq!(core.underruns.load(Ordering::Relaxed), 0, "cold start counted as a dropout");
-    assert!(core.missing_frames.load(Ordering::Relaxed) > 0);
+    assert_eq!(
+        core.counters.underruns.load(Ordering::Relaxed),
+        0,
+        "cold start counted as a dropout"
+    );
+    assert!(core.counters.missing_frames.load(Ordering::Relaxed) > 0);
 
     assert_eq!(w.write(&vec![0.2f32; 512 * 2], 512), 512);
     for _ in 0..16 {
         core.render(&mut out, 256);
     }
-    let dropped = core.underruns.load(Ordering::Relaxed);
+    let dropped = core.counters.underruns.load(Ordering::Relaxed);
     assert!(
         dropped > 0,
         "a stream that ran dry in the middle of playback was not reported"

@@ -361,23 +361,7 @@ impl EqEngine {
         if self.bypass {
             return 0.0;
         }
-        let mut all: Vec<Coefs> = Vec::new();
-        for b in &self.bands {
-            if b.enabled {
-                all.extend(b.coefs(self.sr).unwrap_or_default());
-            }
-        }
-        if all.is_empty() {
-            return 0.0;
-        }
-        let top = (20000.0f64).min(self.sr / 2.0 * 0.99);
-        let steps = 160usize;
-        let mut peak = f64::NEG_INFINITY;
-        for i in 0..=steps {
-            let f = 10.0f64 * (top / 10.0).powf(i as f64 / steps as f64);
-            peak = peak.max(biquad::cascade_response_db(&all, f, self.sr));
-        }
-        peak.max(0.0)
+        chain_peak_boost_db(&self.bands, self.sr)
     }
 
     pub fn chain_channels(&self) -> usize {
@@ -391,4 +375,50 @@ impl EqEngine {
     pub fn is_fading(&self) -> bool {
         self.chain.is_fading()
     }
+}
+
+/// Cheap fingerprint of everything that changes what a set of bands does.
+///
+/// The GUI uses this twice: to decide whether the boost warning has to be
+/// recomputed, and to decide whether the response curves in the plot are still
+/// current.  Both are expensive enough that doing them once per frame — through
+/// the audio mutex in the boost case — was a real source of dropouts.
+pub fn band_signature(bands: &[Band], sample_rate: f64) -> u64 {
+    let mut h: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut mix = |v: u64| {
+        h ^= v;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(sample_rate as u64);
+    for b in bands {
+        mix((b.freq * 8.0) as i64 as u64);
+        mix((b.q * 64.0) as i64 as u64);
+        mix((b.gain_db * 32.0) as i64 as u64);
+        mix((b.order as u64) | ((b.enabled as u64) << 8) | ((b.kind as u64) << 16));
+    }
+    h
+}
+
+/// Loudest point of a set of bands, swept over the audio band.
+///
+/// Free-standing on purpose: the GUI keeps a mirror of the bands and can answer
+/// this without reaching through the audio thread's mutex once per frame.
+pub fn chain_peak_boost_db(bands: &[Band], sample_rate: f64) -> f64 {
+    let mut all: Vec<Coefs> = Vec::new();
+    for b in bands {
+        if b.enabled {
+            all.extend(b.coefs(sample_rate).unwrap_or_default());
+        }
+    }
+    if all.is_empty() {
+        return 0.0;
+    }
+    let top = (20000.0f64).min(sample_rate / 2.0 * 0.99);
+    let steps = 160usize;
+    let mut peak = f64::NEG_INFINITY;
+    for i in 0..=steps {
+        let f = 10.0f64 * (top / 10.0).powf(i as f64 / steps as f64);
+        peak = peak.max(biquad::cascade_response_db(&all, f, sample_rate));
+    }
+    peak.max(0.0)
 }

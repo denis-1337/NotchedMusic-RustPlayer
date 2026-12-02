@@ -312,15 +312,7 @@ fn amp_at(samples: &[f32], freq: f64, fs: f64) -> f64 {
 /// Every rate the app can end up on.  A card set to 8 or 22.05 kHz is rare but
 /// legal, and a filter that drifts with the rate EQs the wrong note.
 const RATES: [f64; 10] = [
-    8_000.0,
-    11_025.0,
-    16_000.0,
-    22_050.0,
-    32_000.0,
-    44_100.0,
-    48_000.0,
-    88_200.0,
-    96_000.0,
+    8_000.0, 11_025.0, 16_000.0, 22_050.0, 32_000.0, 44_100.0, 48_000.0, 88_200.0, 96_000.0,
     192_000.0,
 ];
 
@@ -340,7 +332,10 @@ fn every_shape_sits_on_its_frequency_at_every_rate() {
 
         for (name, c) in [
             ("low cut", biquad::lowcut(f0, fs, 0.707).expect("low cut")),
-            ("high cut", biquad::highcut(f0, fs, 0.707).expect("high cut")),
+            (
+                "high cut",
+                biquad::highcut(f0, fs, 0.707).expect("high cut"),
+            ),
         ] {
             let at = c.response_db(f0, fs);
             assert!(
@@ -439,7 +434,10 @@ fn the_probe_tone_is_the_frequency_it_claims_at_every_rate() {
             level_db: -18.0,
         }
         .amplitude();
-        let rms = (left.iter().map(|&v| f64::from(v) * f64::from(v)).sum::<f64>()
+        let rms = (left
+            .iter()
+            .map(|&v| f64::from(v) * f64::from(v))
+            .sum::<f64>()
             / left.len() as f64)
             .sqrt();
         let measured = frequency_of(&left, fs);
@@ -457,11 +455,15 @@ fn the_probe_tone_is_the_frequency_it_claims_at_every_rate() {
 
 #[test]
 fn octave_steps_double_and_halve_and_stop_at_the_limit() {
-    use notchedmusic::dsp::pump::{Pump, MAX_PROBE_FREQ, MIN_PROBE_FREQ, octave, probe_limit};
+    use notchedmusic::dsp::pump::{MAX_PROBE_FREQ, MIN_PROBE_FREQ, Pump, octave, probe_limit};
     assert_eq!(octave(1000.0, 1, MAX_PROBE_FREQ), 2000.0);
     assert_eq!(octave(1000.0, -1, MAX_PROBE_FREQ), 500.0);
     assert_eq!(octave(1000.0, 3, MAX_PROBE_FREQ), 8000.0);
-    assert_eq!(octave(15_000.0, 1, 22_050.0), 22_050.0, "clamped, not aliased");
+    assert_eq!(
+        octave(15_000.0, 1, 22_050.0),
+        22_050.0,
+        "clamped, not aliased"
+    );
     assert_eq!(octave(20.0, -2, MAX_PROBE_FREQ), 5.0);
     assert_eq!(octave(0.0, 1, MAX_PROBE_FREQ), MIN_PROBE_FREQ);
 
@@ -494,7 +496,11 @@ fn octave_steps_double_and_halve_and_stop_at_the_limit() {
         "probe walked below audibility: {:.1} Hz",
         pump.probe().freq
     );
-    assert_eq!(pump.probe().level_db, -18.0, "octaves must not change the level");
+    assert_eq!(
+        pump.probe().level_db,
+        -18.0,
+        "octaves must not change the level"
+    );
 }
 
 #[test]
@@ -511,7 +517,9 @@ fn the_probe_tone_ignores_the_player_and_the_filters() {
     deep.freq = 1000.0;
     deep.q = 8.0;
     deep.order = 4;
-    engine.set_band(0, &deep).expect("a 4x notch at 1 kHz is legal everywhere");
+    engine
+        .set_band(0, &deep)
+        .expect("a 4x notch at 1 kHz is legal everywhere");
     let mut core = AudioCore::new(engine, Pump::new(fs), reader, 2, fs);
     core.set_probe(ProbeSettings {
         enabled: true,
@@ -587,7 +595,13 @@ fn a_hot_six_band_chain_stays_on_the_number_line() {
             (biquad::FilterKind::Bell, 1_000.0, 12.0, 12.0, 1),
             (biquad::FilterKind::LowCut, 20.0, 0.707, 0.0, 4),
             (biquad::FilterKind::HighCut, top, 0.707, 0.0, 4),
-            (biquad::FilterKind::Notch, (fs * 0.1).min(4_000.0), 8.0, 0.0, 4),
+            (
+                biquad::FilterKind::Notch,
+                (fs * 0.1).min(4_000.0),
+                8.0,
+                0.0,
+                4,
+            ),
         ];
         for (i, (kind, freq, q, gain, order)) in settings.iter().enumerate() {
             let mut band = Band::off();

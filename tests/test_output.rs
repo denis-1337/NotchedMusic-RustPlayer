@@ -113,11 +113,11 @@ fn the_real_output_survives_a_busy_window() {
     let (missing, underruns) = {
         let guard = core.lock().unwrap();
         (
-            guard.missing_frames.load(Ordering::Relaxed),
-            guard.underruns.load(Ordering::Relaxed),
+            guard.counters.missing_frames.load(Ordering::Relaxed),
+            guard.counters.underruns.load(Ordering::Relaxed),
         )
     };
-    let blocked = sink.blocked.load(Ordering::Relaxed);
+    let blocked = sink.counters.blocked.load(Ordering::Relaxed);
     eprintln!(
         "busy window: {underruns} underruns, {missing} silent frames, {blocked} refused \
          callbacks, {holds} lock holds, period {} frames",
@@ -182,8 +182,8 @@ fn the_real_output_survives_a_few_seconds_of_audio() {
     let (missing, underruns) = {
         let guard = sink.core.lock().expect("core lock");
         (
-            guard.missing_frames.load(Ordering::Relaxed),
-            guard.underruns.load(Ordering::Relaxed),
+            guard.counters.missing_frames.load(Ordering::Relaxed),
+            guard.counters.underruns.load(Ordering::Relaxed),
         )
     };
     println!(

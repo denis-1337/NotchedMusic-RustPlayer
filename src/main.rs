@@ -468,10 +468,15 @@ fn selftest() -> Result<(), String> {
         let n = biquad::notch(f0, fs, 8.0).map_err(|e| format!("{fs} Hz notch: {e}"))?;
         let deep = n.response_db(f0, fs);
         if deep > -100.0 {
-            return Err(format!("notch at {f0:.0} Hz on {fs} Hz only {deep:.1} dB deep"));
+            return Err(format!(
+                "notch at {f0:.0} Hz on {fs} Hz only {deep:.1} dB deep"
+            ));
         }
         for (name, c) in [
-            ("low cut", biquad::lowcut(f0, fs, 0.707).map_err(|e| format!("{fs} Hz low cut: {e}"))?),
+            (
+                "low cut",
+                biquad::lowcut(f0, fs, 0.707).map_err(|e| format!("{fs} Hz low cut: {e}"))?,
+            ),
             (
                 "high cut",
                 biquad::highcut(f0, fs, 0.707).map_err(|e| format!("{fs} Hz high cut: {e}"))?,
@@ -479,7 +484,9 @@ fn selftest() -> Result<(), String> {
         ] {
             let at = c.response_db(f0, fs);
             if (at + 3.0103).abs() > 0.05 {
-                return Err(format!("{name} at {f0:.0} Hz on {fs} Hz: {at:+.2} dB at f0, want -3.01"));
+                return Err(format!(
+                    "{name} at {f0:.0} Hz on {fs} Hz: {at:+.2} dB at f0, want -3.01"
+                ));
             }
         }
         for (name, low) in [("low shelf", true), ("high shelf", false)] {
@@ -503,16 +510,22 @@ fn selftest() -> Result<(), String> {
                 (c.response_db(flat_f, fs), c.response_db(boost_f, fs))
             };
             if boost < 8.4 {
-                return Err(format!("{name} at {f0:.0} Hz on {fs} Hz only {boost:+.2} dB deep in the boosted band"));
+                return Err(format!(
+                    "{name} at {f0:.0} Hz on {fs} Hz only {boost:+.2} dB deep in the boosted band"
+                ));
             }
             if flat.abs() > 0.35 {
-                return Err(format!("{name} at {f0:.0} Hz on {fs} Hz: {flat:+.2} dB on the flat side"));
+                return Err(format!(
+                    "{name} at {f0:.0} Hz on {fs} Hz: {flat:+.2} dB on the flat side"
+                ));
             }
         }
         let bell = biquad::bell(f0, fs, 2.0, -6.0).map_err(|e| format!("{fs} Hz bell: {e}"))?;
         let at = bell.response_db(f0, fs);
         if (at + 6.0).abs() > 0.05 {
-            return Err(format!("bell at {f0:.0} Hz on {fs} Hz: {at:+.2} dB at f0, want -6"));
+            return Err(format!(
+                "bell at {f0:.0} Hz on {fs} Hz: {at:+.2} dB at f0, want -6"
+            ));
         }
     }
 
@@ -524,7 +537,9 @@ fn selftest() -> Result<(), String> {
     for fs in RATES {
         let limit = pump::probe_limit(fs);
         if !(limit < fs * 0.5 && limit >= 1.0) {
-            return Err(format!("probe limit {limit:.1} Hz on {fs} Hz reaches Nyquist"));
+            return Err(format!(
+                "probe limit {limit:.1} Hz on {fs} Hz reaches Nyquist"
+            ));
         }
         // An integer number of hertz: one second of samples then puts the tone
         // exactly on an analysis bin.  Never above what the pump allows.
@@ -533,7 +548,10 @@ fn selftest() -> Result<(), String> {
         pmp.set_probe(want, -18.0);
         let got = pmp.probe();
         if (got.freq - want).abs() > 1e-9 {
-            return Err(format!("probe on {fs} Hz: panel says {:.1} Hz, asked for {want:.1}", got.freq));
+            return Err(format!(
+                "probe on {fs} Hz: panel says {:.1} Hz, asked for {want:.1}",
+                got.freq
+            ));
         }
         let frames = fs as usize;
         let mut buf = vec![0.0f32; frames * 2];
@@ -558,7 +576,10 @@ fn selftest() -> Result<(), String> {
         }
         let other = tone_amplitude(&left, fs, want * 1.5);
         if other > 0.02 * level {
-            return Err(format!("probe on {fs} Hz also plays at {:.0} Hz ({other:.5})", want * 1.5));
+            return Err(format!(
+                "probe on {fs} Hz also plays at {:.0} Hz ({other:.5})",
+                want * 1.5
+            ));
         }
         // Too high a request is clamped to just under Nyquist, not aliased.  A
         // fresh pump, because a running tone glides to its new frequency.
@@ -592,13 +613,8 @@ fn selftest() -> Result<(), String> {
     at_tone.q = 8.0;
     at_tone.order = 4;
     engine.set_band(0, &at_tone).map_err(|e| e.to_string())?;
-    let mut core = notchedmusic::audio::device::AudioCore::new(
-        engine,
-        Pump::new(fs),
-        reader,
-        2,
-        fs,
-    );
+    let mut core =
+        notchedmusic::audio::device::AudioCore::new(engine, Pump::new(fs), reader, 2, fs);
     core.set_probe(ProbeSettings {
         enabled: true,
         freq: 1000.0,
@@ -612,7 +628,9 @@ fn selftest() -> Result<(), String> {
     let left: Vec<f32> = buf.iter().step_by(2).copied().collect();
     let stopped = tone_amplitude(&left, fs, 1000.0);
     if stopped < 0.11 {
-        return Err(format!("probe with the player stopped: {stopped:.5} at 1 kHz"));
+        return Err(format!(
+            "probe with the player stopped: {stopped:.5} at 1 kHz"
+        ));
     }
     core.set_active(true);
     for _ in 0..8 {
@@ -661,14 +679,24 @@ fn selftest() -> Result<(), String> {
     for _ in 0..8 {
         core.render(&mut out, 256);
     }
-    if core.underruns.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+    if core
+        .counters
+        .underruns
+        .load(std::sync::atomic::Ordering::Relaxed)
+        != 0
+    {
         return Err("a cold start was counted as a dropout".into());
     }
     w.write(&vec![0.2f32; 512 * 2], 512);
     for _ in 0..16 {
         core.render(&mut out, 256);
     }
-    if core.underruns.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+    if core
+        .counters
+        .underruns
+        .load(std::sync::atomic::Ordering::Relaxed)
+        == 0
+    {
         return Err("a stream that ran dry during playback was not counted".into());
     }
     Ok(())
@@ -776,7 +804,9 @@ fn report() {
         "{:>8}  {:>7}  {:>9}  {:>10}  {:>11}  {:>10}",
         "rate", "f0", "notch", "cut at f0", "shelf at f0", "probe max"
     );
-    for fs in [8_000.0f64, 16_000.0, 22_050.0, 44_100.0, 48_000.0, 96_000.0, 192_000.0] {
+    for fs in [
+        8_000.0f64, 16_000.0, 22_050.0, 44_100.0, 48_000.0, 96_000.0, 192_000.0,
+    ] {
         let f0 = (fs * 0.2).clamp(30.0, 8_000.0);
         let n = biquad::notch(f0, fs, 8.0).unwrap();
         let lc = biquad::lowcut(f0, fs, 0.707).unwrap();

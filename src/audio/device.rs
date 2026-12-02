@@ -200,6 +200,30 @@ pub fn default_device_name() -> Option<String> {
     Some(describe(&d).0)
 }
 
+/// Counters that live **outside** the audio mutex.
+///
+/// The callback is the only writer; everybody else only reads.  They have to be
+/// readable without the mutex, because a status line that blocks on the filters
+/// is one more thread in the way of the callback — and the callback giving up
+/// is exactly what an audible dropout is.
+#[derive(Clone, Default)]
+pub struct Counters {
+    /// Blocks where the ring could not keep up.
+    pub underruns: Arc<AtomicU64>,
+    /// Frames the callback had to fill with silence.
+    pub missing_frames: Arc<AtomicU64>,
+    /// Frames handed to the sound card since the last reset: the yardstick for
+    /// telling a cold start from a dropout.
+    pub delivered: Arc<AtomicU64>,
+    /// Callbacks that found the mutex held.  Lives outside the mutex because
+    /// that is exactly when it is incremented.
+    pub blocked: Arc<AtomicU64>,
+    /// Peak and RMS of what the level stage handed out, as `f64` bits, so the
+    /// level bar needs no lock either.
+    pub peak_bits: Arc<AtomicU64>,
+    pub rms_bits: Arc<AtomicU64>,
+}
+
 /// Everything the callback touches.  The GUI shares it through the same mutex.
 pub struct AudioCore {
     pub engine: EqEngine,
@@ -207,11 +231,7 @@ pub struct AudioCore {
     pub reader: Reader,
     pub channels: usize,
     pub sample_rate: f64,
-    pub underruns: AtomicU64,
-    pub missing_frames: AtomicU64,
-    /// Frames handed to the sound card since the last reset: the yardstick for
-    /// telling a cold start from a dropout.
-    pub delivered: AtomicU64,
+    pub counters: Counters,
     /// Cleared when the stream should emit silence.
     pub active: AtomicBool,
 }
@@ -224,11 +244,14 @@ impl AudioCore {
             reader,
             channels: channels.clamp(1, crate::dsp::MAX_CHANNELS),
             sample_rate: rate,
-            underruns: AtomicU64::new(0),
-            missing_frames: AtomicU64::new(0),
-            delivered: AtomicU64::new(0),
+            counters: Counters::default(),
             active: AtomicBool::new(true),
         }
+    }
+
+    /// Handles for the counters, for threads that must not take the mutex.
+    pub fn counters(&self) -> Counters {
+        self.counters.clone()
     }
 
     pub fn set_active(&self, on: bool) {
@@ -239,7 +262,7 @@ impl AudioCore {
     pub fn reset(&mut self) {
         self.engine.reset();
         self.pump.reset();
-        self.delivered.store(0, Ordering::Relaxed);
+        self.counters.delivered.store(0, Ordering::Relaxed);
     }
 
     /// Change one band of the live filter chain.
@@ -281,9 +304,12 @@ impl AudioCore {
         let want = frames.min(out.len() / nch);
         if self.active.load(Ordering::Relaxed) {
             let got = self.reader.read(out, want);
-            self.delivered.fetch_add(got as u64, Ordering::Relaxed);
+            self.counters
+                .delivered
+                .fetch_add(got as u64, Ordering::Relaxed);
             if got < want {
-                self.missing_frames
+                self.counters
+                    .missing_frames
                     .fetch_add((want - got) as u64, Ordering::Relaxed);
                 // A short block is a dropout once audio has been flowing.  The
                 // old rule — count only blocks that were partly filled — hid
@@ -291,8 +317,8 @@ impl AudioCore {
                 // completely empty is the loudest kind of hole and was never
                 // reported.  The empty blocks before the first samples arrive
                 // (start-up, seek, track change) stay uncounted.
-                if self.delivered.load(Ordering::Relaxed) >= (want * 2) as u64 {
-                    self.underruns.fetch_add(1, Ordering::Relaxed);
+                if self.counters.delivered.load(Ordering::Relaxed) >= (want * 2) as u64 {
+                    self.counters.underruns.fetch_add(1, Ordering::Relaxed);
                 }
                 for v in out[got * nch..want * nch].iter_mut() {
                     *v = 0.0;
@@ -308,6 +334,16 @@ impl AudioCore {
         for v in out[want * nch..].iter_mut() {
             *v = 0.0;
         }
+        // Publish the level for the GUI through an atomic: a level bar that
+        // takes the audio mutex would be yet another reason for the callback to
+        // be told to wait.
+        let meter = self.pump.take_meter();
+        self.counters
+            .peak_bits
+            .store(meter.peak.to_bits(), Ordering::Relaxed);
+        self.counters
+            .rms_bits
+            .store(meter.rms.to_bits(), Ordering::Relaxed);
     }
 }
 
@@ -319,10 +355,10 @@ pub struct Sink {
     pub sample_rate: f64,
     pub channels: usize,
     pub buffer_frames: usize,
-    /// Callbacks that found the lock held and emitted silence instead of
-    /// waiting.  Lives outside the mutex because that is exactly when it is
-    /// incremented.
-    pub blocked: Arc<AtomicU64>,
+    /// Counter handles for readers that must not touch the mutex.
+    pub counters: Counters,
+    /// Spare ring handle used only to read how much audio is buffered.
+    fill: Reader,
 }
 
 /// Pick a stream configuration: prefer the requested rate, two channels and
@@ -466,12 +502,23 @@ impl Sink {
 
         let cap_frames = (rate as f64 * DEFAULT_TARGET_FILL_SEC * 4.0).max(4096.0) as usize;
         let (writer, reader) = ring(cap_frames, channels as usize);
-        let blocked = Arc::new(AtomicU64::new(0));
+        let fill = reader.watcher();
         let core = Arc::new(Mutex::new(build(channels as usize, rate as f64, reader)));
+        // Hand the counter handles to the callback and to the caller: neither
+        // may take the mutex to find out how the stream is doing.
+        let counters = match core.lock() {
+            Ok(g) => g.counters(),
+            Err(_) => {
+                return Err(AudioError::Build {
+                    device: device_name.clone(),
+                    why: "the audio core was poisoned while opening".to_string(),
+                });
+            }
+        };
 
         let stream = match format {
-            SampleFormat::F32 => build_f32(&device, &config, Arc::clone(&core), &blocked),
-            SampleFormat::I16 => build_i16(&device, &config, Arc::clone(&core), &blocked),
+            SampleFormat::F32 => build_f32(&device, &config, Arc::clone(&core), &counters),
+            SampleFormat::I16 => build_i16(&device, &config, Arc::clone(&core), &counters),
             other => Err(AudioError::Build {
                 device: device_name.clone(),
                 why: format!("unsupported sample format {other:?}"),
@@ -491,7 +538,8 @@ impl Sink {
                 sample_rate: rate as f64,
                 channels: channels as usize,
                 buffer_frames,
-                blocked,
+                counters,
+                fill,
             },
             writer,
         ))
@@ -506,13 +554,11 @@ impl Sink {
     }
 
     /// Seconds of audio still waiting in the ring (0…capacity).
+    ///
+    /// Uses the ring's own atomics: asking the audio core would take the mutex,
+    /// and the status line asks on every frame.
     pub fn fill_seconds(&self) -> f64 {
-        let used = self
-            .core
-            .lock()
-            .map(|c| c.reader.capacity() - c.reader.available())
-            .unwrap_or(0);
-        used as f64 / self.sample_rate.max(1.0)
+        self.fill.buffered() as f64 / self.sample_rate.max(1.0)
     }
 }
 
@@ -520,28 +566,39 @@ fn build_f32(
     device: &Device,
     config: &StreamConfig,
     core: Arc<Mutex<AudioCore>>,
-    blocked: &Arc<AtomicU64>,
+    counters: &Counters,
 ) -> Result<Stream, AudioError> {
     let name = describe(device).0;
-    let blocked_cb = Arc::clone(blocked);
+    let blocked_cb = Arc::clone(&counters.blocked);
     device
         .build_output_stream(
             *config,
             move |data: &mut [f32], _info| {
-                // try_lock, never lock: if the GUI happens to hold the core at
-                // this exact moment, silence for one period is far better than
-                // blocking a real-time thread — and far better than leaving
-                // `data` untouched, which would replay the previous period.
-                match core.try_lock() {
-                    Ok(mut g) => {
+                // Look away first, then wait.  Handing the sound card a period
+                // of silence is an audible click, and every holder of this
+                // mutex now does microsecond work (knobs, transport, filter
+                // changes — counters and the level bar no longer take it at
+                // all), so a short wait is the cheaper mistake.  `data` is
+                // always filled: an untouched buffer would replay the previous
+                // period, which is how it used to crackle.
+                let mut waited = false;
+                let mut guard = match core.try_lock() {
+                    Ok(g) => Some(g),
+                    Err(_) => {
+                        waited = true;
+                        core.lock().ok()
+                    }
+                };
+                match guard.as_mut() {
+                    Some(g) => {
                         let frames = data.len() / g.channels.max(1);
                         data.fill(0.0);
                         g.render(data, frames);
                     }
-                    Err(_) => {
-                        data.fill(0.0);
-                        blocked_cb.fetch_add(1, Ordering::Relaxed);
-                    }
+                    None => data.fill(0.0),
+                }
+                if waited {
+                    blocked_cb.fetch_add(1, Ordering::Relaxed);
                 }
             },
             move |e| {
@@ -561,17 +618,25 @@ fn build_i16(
     device: &Device,
     config: &StreamConfig,
     core: Arc<Mutex<AudioCore>>,
-    blocked: &Arc<AtomicU64>,
+    counters: &Counters,
 ) -> Result<Stream, AudioError> {
     let name = describe(device).0;
-    let blocked_cb = Arc::clone(blocked);
+    let blocked_cb = Arc::clone(&counters.blocked);
     let mut scratch: Vec<f32> = Vec::new();
     device
         .build_output_stream(
             *config,
             move |data: &mut [i16], _info| {
-                match core.try_lock() {
-                    Ok(mut g) => {
+                let mut waited = false;
+                let mut guard = match core.try_lock() {
+                    Ok(g) => Some(g),
+                    Err(_) => {
+                        waited = true;
+                        core.lock().ok()
+                    }
+                };
+                match guard.as_mut() {
+                    Some(g) => {
                         let nch = g.channels.max(1);
                         let frames = data.len() / nch;
                         scratch.clear();
@@ -581,10 +646,10 @@ fn build_i16(
                             *d = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
                         }
                     }
-                    Err(_) => {
-                        data.fill(0);
-                        blocked_cb.fetch_add(1, Ordering::Relaxed);
-                    }
+                    None => data.fill(0),
+                }
+                if waited {
+                    blocked_cb.fetch_add(1, Ordering::Relaxed);
                 }
             },
             move |e| {

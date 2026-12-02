@@ -166,6 +166,13 @@ pub struct App {
     saved_at: Option<Instant>,
     muted: bool,
     volume_before_mute: f64,
+    /// Cached boost sweep over the mirrored bands, with the fingerprint of the
+    /// settings it was computed from.  Sweeping the chain on every frame — as
+    /// the warning used to — was a sure way to interrupt the sound card.
+    boost: f64,
+    boost_sig: u64,
+    /// The plot's response curves, cached between frames for the same reason.
+    curves: plot::Curves,
     /// `--shot`: write one frame to this file and exit.
     shot: Option<PathBuf>,
     shot_sent: bool,
@@ -269,6 +276,11 @@ impl App {
             saved_at: None,
             muted: false,
             volume_before_mute: 1.0,
+            boost: 0.0,
+            curves: plot::Curves::new(),
+            // A value no real settings fingerprint can produce, so the first
+            // frame always computes.
+            boost_sig: u64::MAX,
             shot,
             shot_sent: false,
             shot_done: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -891,60 +903,98 @@ playlist and curve to move it, and pull the window's edge to resize.",
                 let cur = self.player.output().clone();
                 let cur_id = cur.device_id.clone();
                 let cur_rate = cur.rate;
+                let cur_buf = cur.buffer_ms;
                 let devices = self.devices.clone();
+                let period = self.status.buffer_ms;
+                let late = self.status.blocked;
+                let running = self.status.sample_rate;
+                let backend = Player::backend();
                 if ui.button("refresh devices").clicked() {
                     self.devices = Player::devices();
                     self.flash("device list refreshed");
                 }
+                ui.separator();
+
                 let mut pick: Option<Option<String>> = None;
+                ui.label("Output device");
+                // Scrollable and short: a long device list used to push the rest
+                // of this menu below the bottom edge of the window, and an
+                // egui menu has no scrollbar of its own — the settings at the
+                // bottom then existed but nobody could reach them.
+                egui::ScrollArea::vertical()
+                    .id_salt("device list")
+                    .max_height(160.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for d in &devices {
+                            let mark = if d.id == cur_id.clone().unwrap_or_default()
+                                || (cur_id.is_none() && d.is_default)
+                            {
+                                "*"
+                            } else {
+                                " "
+                            };
+                            let label = format!("{mark} {}  [{} ch]", d.name, d.max_channels);
+                            if ui.button(label).clicked() {
+                                pick = Some(if d.is_default && cur_id.is_none() {
+                                    None
+                                } else {
+                                    Some(d.id.clone())
+                                });
+                            }
+                        }
+                    });
+                ui.separator();
+
                 let mut rate: Option<u32> = None;
+                ui.label(format!("Sample rate (currently {cur_rate} Hz)"));
+                ui.horizontal(|ui| {
+                    for r in crate::audio::device::OFFERED_RATES {
+                        let mark = if r == cur_rate { "*" } else { " " };
+                        if ui.button(format!("{mark} {r}")).clicked() {
+                            rate = Some(r);
+                        }
+                    }
+                });
+                ui.separator();
+
                 let mut buffer: Option<u32> = None;
-                for d in &devices {
-                    let mark = if d.id == cur_id.clone().unwrap_or_default()
-                        || (cur_id.is_none() && d.is_default)
-                    {
-                        "*"
-                    } else {
-                        " "
-                    };
-                    let label = format!("{mark} {}  [{} ch]", d.name, d.max_channels);
-                    if ui.button(label).clicked() {
-                        pick = Some(if d.is_default && cur_id.is_none() {
-                            None
+                let name = if cur_buf == 0 {
+                    format!("automatic ({} ms)", crate::audio::device::DEFAULT_BUFFER_MS)
+                } else {
+                    format!("{cur_buf} ms")
+                };
+                ui.label(format!(
+                    "Audio buffer — set to {name}, card asks for {period:.0} ms"
+                ))
+                    .on_hover_text(
+                        "One hardware period: how much audio the sound card asks for at a                          time.  Bigger survives a busy machine and costs latency; smaller                          reacts sooner to the knobs.  It takes effect the moment you click.",
+                    );
+                ui.horizontal_wrapped(|ui| {
+                    for b in [0, 5, 10, 20, 40, 80, 160] {
+                        let mark = if b == cur_buf { "*" } else { " " };
+                        let label = if b == 0 {
+                            format!("{mark} auto")
                         } else {
-                            Some(d.id.clone())
-                        });
+                            format!("{mark} {b} ms")
+                        };
+                        if ui.button(label).clicked() {
+                            buffer = Some(b);
+                        }
                     }
+                });
+                if late > 0 {
+                    ui.label(
+                        RichText::new(format!(
+                            "{late} callbacks had to wait — 40 or 80 ms usually stops it"
+                        ))
+                        .color(Color32::from_rgb(250, 190, 90)),
+                    );
                 }
                 ui.separator();
-                ui.label("Sample rate");
-                for r in crate::audio::device::OFFERED_RATES {
-                    let mark = if r == cur_rate { "*" } else { " " };
-                    if ui.button(format!("{mark} {r} Hz")).clicked() {
-                        rate = Some(r);
-                    }
-                }
-                ui.separator();
-                // The size of one callback.  The sound card asks for audio on
-                // this beat; if the program cannot deliver in time the audio
-                // breaks, so a bigger period buys robustness and costs latency.
-                ui.label("Audio buffer")
-                    .on_hover_text("One hardware period: how much audio the sound card asks for at a time.\nBigger survives a busy machine; smaller reacts sooner to the knobs.");
-                let cur_buf = cur.buffer_ms;
-                for b in [0, 5, 10, 20, 40, 80] {
-                    let mark = if b == cur_buf { "*" } else { " " };
-                    let label = if b == 0 {
-                        format!("{mark} automatic ({} ms)", crate::audio::device::DEFAULT_BUFFER_MS)
-                    } else {
-                        format!("{mark} {b} ms")
-                    };
-                    if ui.button(label).clicked() {
-                        buffer = Some(b);
-                    }
-                }
-                ui.separator();
-                ui.label(format!("backend: {}", Player::backend()));
-                ui.label(format!("running at: {:.0} Hz", self.status.sample_rate));
+                ui.label(format!("backend: {backend}"));
+                ui.label(format!("running at: {running:.0} Hz"));
+
                 if let Some(id) = pick {
                     let mut out = self.player.output().clone();
                     out.device_id = id;
@@ -973,7 +1023,10 @@ playlist and curve to move it, and pull the window's edge to resize.",
                     } else {
                         self.touch();
                         let text = if b == 0 {
-                            "audio buffer: automatic".to_string()
+                            format!(
+                                "audio buffer: automatic ({} ms)",
+                                crate::audio::device::DEFAULT_BUFFER_MS
+                            )
                         } else {
                             format!("audio buffer: {b} ms")
                         };
@@ -1177,6 +1230,25 @@ playlist and curve to move it, and pull the window's edge to resize.",
         }
     }
 
+    /// Biggest boost the bands ask for, computed from the GUI's own mirror and
+    /// only when the bands or the output changed.  The mirrored bands are what
+    /// the panels show, so the number matches the picture, and no frame spends
+    /// time inside the audio thread's mutex.
+    fn peak_boost(&mut self) -> f64 {
+        let bypass = self.player.bypass();
+        let mut sig = crate::dsp::band_signature(&self.bands, self.status.sample_rate);
+        sig ^= (bypass as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        if sig != self.boost_sig {
+            self.boost_sig = sig;
+            self.boost = if bypass {
+                0.0
+            } else {
+                crate::dsp::chain_peak_boost_db(&self.bands, self.status.sample_rate)
+            };
+        }
+        self.boost
+    }
+
     fn band_panels(&mut self, ui: &mut Ui, width: f32) {
         let mut events: Vec<(usize, Band)> = Vec::new();
         let mut select: Option<usize> = None;
@@ -1214,7 +1286,6 @@ playlist and curve to move it, and pull the window's edge to resize.",
                         })
                         .inner_margin(if narrow { 6.0 } else { 8.0 })
                         .show(column, |ui| {
-                            
                             ui.horizontal(|ui| {
                                 if ui
                                     .add(egui::Label::new(
@@ -1266,8 +1337,7 @@ playlist and curve to move it, and pull the window's edge to resize.",
                                 // the band has right now: the quick way to walk a
                                 // rumble from 100 Hz to 50 or a hum from 50 up to 400.
                                 for oct in [-1, 1] {
-                                    let next =
-                                        crate::dsp::pump::octave(band.freq, oct, limit);
+                                    let next = crate::dsp::pump::octave(band.freq, oct, limit);
                                     let text = if oct < 0 { "÷2" } else { "×2" };
                                     if ui
                                         .button(text)
@@ -1370,7 +1440,7 @@ playlist and curve to move it, and pull the window's edge to resize.",
                 }
             });
         }
-        let boost = self.player.peak_boost_db();
+        let boost = self.peak_boost();
         if boost > 6.0 {
             ui.label(
                 RichText::new(format!(
@@ -1574,11 +1644,12 @@ playlist and curve to move it, and pull the window's edge to resize.",
              the sound card never has to wait for the decoder.",
         );
         if !tight && st.buffer_ms > 0.0 {
-            ui.label(format!("period {:.0} ms", st.buffer_ms)).on_hover_text(
-                "One hardware period: what the sound card asks for in one callback.  Bigger \
+            ui.label(format!("period {:.0} ms", st.buffer_ms))
+                .on_hover_text(
+                    "One hardware period: what the sound card asks for in one callback.  Bigger \
                  survives a busy machine, smaller reacts sooner to the knobs.  Set it in the \
                  Audio menu.",
-            );
+                );
         }
         if st.underruns > 0 {
             ui.label(
@@ -1596,9 +1667,10 @@ playlist and curve to move it, and pull the window's edge to resize.",
                     .color(Color32::from_rgb(250, 190, 90)),
             )
             .on_hover_text(
-                "Callbacks that found the filters busy and handed over silence instead of \
-                 waiting: the sound card is never blocked, but one period of audio is lost. \
-                 A bigger period in the Audio menu means fewer of these.",
+                "Callbacks that found the filters locked by the interface and had to wait \
+                 for them.  A few are normal; a growing number while audio stutters means \
+                 the machine is too busy for the current period — pick 40 or 80 ms under \
+                 Audio ▸ Audio buffer.",
             );
         }
         plot::level_bar(
@@ -2100,6 +2172,7 @@ impl App {
                 vec2(width, height),
                 sr,
                 &bands,
+                &mut self.curves,
                 if probe.enabled {
                     Some(probe.freq)
                 } else {

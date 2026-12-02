@@ -160,6 +160,9 @@ pub struct Pump {
     /// filters are folded in.
     probe_request_db: f64,
     peak: f64,
+    /// Running square sum since the last [`Pump::take_meter`], for the level
+    /// bar's RMS trace.
+    sumsq: f64,
     nframes: i64,
 }
 
@@ -185,6 +188,7 @@ impl Pump {
             target_probe_amp: 0.0,
             probe_request_db: ProbeSettings::default().level_db,
             peak: 0.0,
+            sumsq: 0.0,
             nframes: 0,
         }
     }
@@ -298,6 +302,7 @@ impl Pump {
     pub fn reset(&mut self) {
         self.probe_phase = 0.0;
         self.peak = 0.0;
+        self.sumsq = 0.0;
         self.nframes = 0;
     }
 
@@ -312,6 +317,7 @@ impl Pump {
         let nch = self.nch;
         let max_frames = (buf.len() / nch).min(frames);
         let mut peak = self.peak;
+        let mut sumsq = self.sumsq;
 
         for f in 0..max_frames {
             // Gain and probe level ramp once per frame, not per sample.
@@ -339,10 +345,12 @@ impl Pump {
                 if a > peak {
                     peak = a;
                 }
+                sumsq += y * y;
             }
         }
 
         self.peak = peak;
+        self.sumsq = sumsq;
         self.nframes += max_frames as i64;
     }
 
@@ -352,13 +360,16 @@ impl Pump {
         self.nch
     }
 
-    /// Report the peak level since the last call and reset it.
+    /// Peak and RMS of everything this stage handed out since the last call.
+    /// The GUI reads that through an atomic, so nothing here needs a lock.
     pub fn take_meter(&mut self) -> Meter {
+        let samples = (self.nframes.max(0) as f64 * self.nch as f64).max(1.0);
         let m = Meter {
             peak: self.peak,
-            rms: 0.0,
+            rms: (self.sumsq / samples).sqrt(),
         };
         self.peak = 0.0;
+        self.sumsq = 0.0;
         self.nframes = 0;
         m
     }

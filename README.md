@@ -35,9 +35,11 @@ Written in Rust. One binary, no Python, no ffmpeg, no Qt, no web runtime.
 * **Playlists**: drop files or whole folders, queue up an album, shuffle, repeat, seek.
   Decodes MP3, AAC/M4A, Ogg, FLAC, WAV and more — no external program needed.
 * **Keeps its buffer out of the trouble**: about 2 s of decoded audio waiting, the next track decoded
-  in the background, and a hardware period you can set to 5…80 ms (`Audio ▸ Audio buffer`,
+  in the background, and a hardware period you can set to 5…160 ms (`Audio ▸ Audio buffer`,
   `--buffer-ms`).  The status line distinguishes the two ways audio can go wrong: *dropouts* (the
-  reservoir ran dry) and *late* callbacks (the machine was busy).
+  reservoir ran dry) and *late* callbacks (the callback had to wait for the interface).  Neither the
+  status line nor the plot ever takes the audio lock, and the decoder threads run below the audio
+  thread's priority.
 * Goes down to 520 × 400: the filter panels give up their sliders, transport and status line split into
   two rows, and `Ctrl+P` hides the playlist altogether
 * Remembers everything: the last filters, volume, window size and the chosen output device come back
@@ -51,8 +53,8 @@ Written in Rust. One binary, no Python, no ffmpeg, no Qt, no web runtime.
 Grab the newest [release](../../releases) and unpack it:
 
 ```bash
-tar xf notched-music-1.1.1-linux-x86_64.tar.gz
-cd notched-music-1.1.1-linux-x86_64
+tar xf notched-music-1.1.2-linux-x86_64.tar.gz
+cd notched-music-1.1.2-linux-x86_64
 ./notched-music
 ```
 
@@ -62,8 +64,8 @@ The same archive works on any x86-64 Linux with glibc ≥ 2.31 (Ubuntu 20.04+, D
 Two more shapes of the same build:
 
 ```bash
-sh notched-music-1.1.1-linux-x86_64.run   # self-extracting, installs to ~/.local/share/notchedmusic
-./notched-music-1.1.1-x86_64.AppImage     # one single file, run it anywhere
+sh notched-music-1.1.2-linux-x86_64.run   # self-extracting, installs to ~/.local/share/notchedmusic
+./notched-music-1.1.2-x86_64.AppImage     # one single file, run it anywhere
 ```
 
 `sh …run` rather than `./…run`: a file downloaded from the release page arrives without an executable
@@ -72,7 +74,7 @@ ship no `libfuse2` any more; on a machine that still refuses to mount it, unpack
 program from there:
 
 ```bash
-./notched-music-1.1.1-x86_64.AppImage --appimage-extract
+./notched-music-1.1.2-x86_64.AppImage --appimage-extract
 ./squashfs-root/AppRun
 ```
 
@@ -235,15 +237,19 @@ three disabled bands on top, and the six kind names are `notch`, `bell`, `lowshe
 NM_TEST_MUSIK="/path/to/your/music" cargo test --offline
 ```
 
-39 tests cover the biquad maths for all six shapes at ten sample rates (8 kHz … 192 kHz), the filter
+43 tests cover the biquad maths for all six shapes at ten sample rates (8 kHz … 192 kHz), the filter
 chain against a direct cascade, live filter switching (click-free, including a +12 dB shelf switched in
 while a tone plays), the six-band chain at maximum boost (finite, and never past the soft clipper), the
 probe tone's frequency and level at every rate, octave buttons and their Nyquist clamp, the ring buffer
 (a track change really throws away what was still buffered), the resampler (length and aliasing),
 preset files, decoding of real files (duration, seeking, chunk-wise reading, garbage files) and, if a
 sound device exists, three seconds of real output plus a deliberately busy 1.6 s window — UI work,
-filter changes and a lock held on purpose — with zero dropouts. Without a sound device those tests step
-aside instead of failing.
+filter changes and a lock held on purpose — with zero dropouts. `tests/test_contention.rs` is the part
+that keeps the dropout from coming back: it proves the status line reads its numbers from atomics
+instead of the audio mutex, that the boost warning is computed from the interface's own copy of the
+bands, and it drives a six-second window of exactly the work the interface does every frame while real
+music plays through the real device — asserting zero dropouts and zero waiting callbacks. Without a
+sound device or music files those tests step aside instead of failing.
 
 `notched-music --selftest` runs the same analytic checks without a test harness; `--report` prints the
 measured tables quoted above.

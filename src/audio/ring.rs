@@ -85,6 +85,13 @@ impl Writer {
         self.inner.cap - (self.pos - r)
     }
 
+    /// Frames waiting in the ring, without needing the consumer's handle.
+    /// Reading this is lock-free and cheap, which is why the level bar and the
+    /// status line use it instead of going through the audio mutex.
+    pub fn used(&self) -> usize {
+        self.inner.cap - self.free()
+    }
+
     pub fn close(&self) {
         self.inner.closed.store(true, Ordering::Release);
     }
@@ -142,6 +149,24 @@ impl Reader {
     pub fn available(&self) -> usize {
         let w = self.inner.w.load(Ordering::Acquire);
         w - self.pos
+    }
+
+    /// How much the producer has ahead of the consumer, independent of this
+    /// handle's own position: a spare `Reader` can watch the fill level.
+    pub fn buffered(&self) -> usize {
+        let w = self.inner.w.load(Ordering::Acquire);
+        let r = self.inner.r.load(Ordering::Acquire);
+        w.saturating_sub(r)
+    }
+
+    /// A second handle onto the same ring, for asking [`Reader::buffered`]
+    /// without the audio mutex.  It must never call [`Reader::read`]: the ring
+    /// has exactly one consumer, and that is the audio callback.
+    pub fn watcher(&self) -> Reader {
+        Reader {
+            inner: Arc::clone(&self.inner),
+            pos: self.pos,
+        }
     }
 
     pub fn is_closed(&self) -> bool {

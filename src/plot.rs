@@ -10,7 +10,7 @@ use egui::{
 };
 
 use crate::dsp::biquad::{self, Coefs};
-use crate::dsp::{Band, N_BANDS};
+use crate::dsp::{Band, N_BANDS, band_signature};
 
 /// Left edge of the frequency axis.
 pub const F_MIN: f64 = 20.0;
@@ -39,7 +39,89 @@ pub fn band_color(index: usize) -> Color32 {
 /// loop would otherwise design (and allocate) a filter for every pixel of every
 /// band, which is what makes a big window crawl.
 fn prepared(band: &Band, sample_rate: f64) -> Vec<Coefs> {
-    band.coefs(sample_rate).unwrap_or_else(|_| vec![Coefs::IDENTITY])
+    band.coefs(sample_rate)
+        .unwrap_or_else(|_| vec![Coefs::IDENTITY])
+}
+
+/// The frequency of sample `s` out of `steps`, on the logarithmic axis.
+///
+/// Independent of the pixel width on purpose: that is what makes the cached
+/// curve usable when the window is resized.
+fn freq_at_step(s: usize, steps: usize, sample_rate: f64) -> f64 {
+    let fhi = f_max_for(sample_rate);
+    let t = s as f64 / (steps.saturating_sub(1)).max(1) as f64;
+    F_MIN * (fhi / F_MIN).powf(t)
+}
+
+/// The curves of the plot, kept between frames.
+///
+/// Recomputing them is the most expensive thing this window does: up to 4000
+/// points per curve, six curves plus their sum, each point a biquad cascade
+/// evaluated on the unit circle.  Nothing in them moves until a band, the
+/// sample rate or the number of points moves, so they are computed once and
+/// only mapped to pixels afterwards.  A window that repaints sixty times a
+/// second must not spend its time there: the busier this thread is, the more
+/// often the sound card is told to wait.
+#[derive(Default)]
+pub struct Curves {
+    sig: u64,
+    coefs: Vec<Vec<Coefs>>,
+    per_band: Vec<Vec<f64>>,
+    combined: Vec<f64>,
+}
+
+impl Curves {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn refresh(&mut self, bands: &[Band; N_BANDS], sample_rate: f64, steps: usize) {
+        let mut sig = band_signature(bands, sample_rate);
+        sig ^= (steps as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        if sig == self.sig && self.per_band.len() == N_BANDS && self.combined.len() == steps {
+            return;
+        }
+        self.sig = sig;
+        self.coefs = bands.iter().map(|b| prepared(b, sample_rate)).collect();
+        self.per_band = self
+            .coefs
+            .iter()
+            .map(|c| {
+                (0..steps)
+                    .map(|i| {
+                        biquad::cascade_response_db(
+                            c,
+                            freq_at_step(i, steps, sample_rate),
+                            sample_rate,
+                        )
+                    })
+                    .collect()
+            })
+            .collect();
+        self.combined = (0..steps)
+            .map(|i| {
+                let f = freq_at_step(i, steps, sample_rate);
+                let mut db = 0.0;
+                for (band, c) in bands.iter().zip(self.coefs.iter()) {
+                    if band.enabled {
+                        db += biquad::cascade_response_db(c, f, sample_rate);
+                    }
+                }
+                db
+            })
+            .collect();
+    }
+
+    /// Total response at one frequency, for the read-out on hover.
+    pub fn response_at(&self, bands: &[Band; N_BANDS], freq: f64, sample_rate: f64) -> f64 {
+        let mut db = 0.0;
+        for (band, c) in bands.iter().zip(self.coefs.iter()) {
+            if band.enabled {
+                db += biquad::cascade_response_db(c, freq, sample_rate);
+            }
+        }
+        db
+    }
 }
 
 fn f_max_for(sample_rate: f64) -> f64 {
@@ -98,6 +180,7 @@ pub fn show(
     size: Vec2,
     sample_rate: f64,
     bands: &[Band; N_BANDS],
+    curves: &mut Curves,
     probe_freq: Option<f64>,
     selected: usize,
     drag: &mut Option<usize>,
@@ -176,38 +259,30 @@ pub fn show(
         text,
     );
 
-    // Curves: one point per device-independent pixel, in dB steps (that is where
-    // a deep notch moves fastest).
+    // Curves: one point per device-independent pixel, cached between frames.
     let steps = (w.max(200.0) as usize).clamp(400, 4000);
-    let curves: Vec<Vec<Coefs>> = bands.iter().map(|b| prepared(b, sample_rate)).collect();
+    curves.refresh(bands, sample_rate, steps);
+    let frac = 1.0 / (steps.saturating_sub(1)).max(1) as f32;
     for (i, band) in bands.iter().enumerate() {
         if !band.enabled {
             continue;
         }
         let color = band_color(i);
-        let mut points: Vec<Pos2> = Vec::with_capacity(steps);
-        for s in 0..steps {
-            let x = s as f32 / (steps - 1) as f32 * w;
-            let f = freq_of_x(x, w, sample_rate);
-            let db = biquad::cascade_response_db(&curves[i], f, sample_rate);
-            points.push(pos2(rect.left() + x, rect.top() + y_of(db, h)));
-        }
+        let points: Vec<Pos2> = curves.per_band[i]
+            .iter()
+            .enumerate()
+            .map(|(s, &db)| pos2(rect.left() + s as f32 * frac * w, rect.top() + y_of(db, h)))
+            .collect();
         painter.line(points, egui::epaint::PathStroke::new(1.6, color));
     }
 
     // Combined response.
-    let mut combined: Vec<Pos2> = Vec::with_capacity(steps);
-    for s in 0..steps {
-        let x = s as f32 / (steps - 1) as f32 * w;
-        let f = freq_of_x(x, w, sample_rate);
-        let mut db = 0.0;
-        for (i, band) in bands.iter().enumerate() {
-            if band.enabled {
-                db += biquad::cascade_response_db(&curves[i], f, sample_rate);
-            }
-        }
-        combined.push(pos2(rect.left() + x, rect.top() + y_of(db, h)));
-    }
+    let combined: Vec<Pos2> = curves
+        .combined
+        .iter()
+        .enumerate()
+        .map(|(s, &db)| pos2(rect.left() + s as f32 * frac * w, rect.top() + y_of(db, h)))
+        .collect();
     painter.line(
         combined,
         egui::epaint::PathStroke::new(2.4, Color32::from_gray(235)),
@@ -281,12 +356,7 @@ pub fn show(
         let p = response.hover_pos().unwrap_or(Pos2::NAN);
         if p.is_finite() {
             let f = freq_of_x(p.x - rect.left(), w, sample_rate);
-            let mut db = 0.0;
-            for (i, band) in bands.iter().enumerate() {
-                if band.enabled {
-                    db += biquad::cascade_response_db(&curves[i], f, sample_rate);
-                }
-            }
+            let db = curves.response_at(bands, f, sample_rate);
             response
                 .clone()
                 .on_hover_text(format!("{}   {:+.2} dB", fmt_freq(f), db));
