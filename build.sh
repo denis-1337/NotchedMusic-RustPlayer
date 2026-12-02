@@ -97,6 +97,11 @@ header="$(mktemp)"
     echo 'set -e'
     echo 'payload=__PAYLOAD_LINE__'
     echo 'dest=${1:-$HOME/.local/share/notchedmusic}'
+    # Someone who types "sh file.run --check" means the dry run of install.sh,
+    # and mkdir would answer with "unknown option" instead.
+    echo 'case "$dest" in'
+    echo '    -*) echo "usage: sh $0 [target directory]  (a dry run: unpack, then ./install.sh --check)" >&2; exit 2 ;;'
+    echo 'esac'
     # A copy through a chat program or a half-finished download truncates the
     # archive part; that is worth saying out loud instead of failing quietly.
     echo 'if ! tail -n +"$payload" "$0" | gzip -t 2>/dev/null; then'
